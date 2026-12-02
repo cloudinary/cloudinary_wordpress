@@ -134,6 +134,19 @@ class Delivery implements Setup {
 
 		$this->plugin = $plugin;
 		add_action( 'cloudinary_connected', array( $this, 'init' ) );
+		add_action( 'cloudinary_version_upgrade', array( $this, 'clear_replacement_cache' ) );
+	}
+
+	/**
+	 * Clear the replacement cache after a plugin update.
+	 *
+	 * The cached tags skip rebuild_tag(), so without this, a page keeps the markup of the old
+	 * version until the post is saved or the delivery settings change.
+	 *
+	 * @hook cloudinary_version_upgrade
+	 */
+	public function clear_replacement_cache() {
+		$this->do_clear_cache( false );
 	}
 
 	/**
@@ -1465,8 +1478,8 @@ class Delivery implements Setup {
 				$meta['overwrite_transformations'] = $tag_element['overwrite_transformations'];
 				$meta['cloudinary_id']             = $relationship->public_id;
 				$meta['transformations']           = $tag_element['transformations'];
-				// Add new srcset.
-				$element = wp_image_add_srcset_and_sizes( self::remove_tag_attribute( $tag_element['original'], 'srcset' ), $meta, $tag_element['id'] );
+				// Add new srcset. Remove the old one first, as core appends a srcset and does not replace it.
+				$element = wp_image_add_srcset_and_sizes( Utils::remove_tag_attribute( $tag_element['original'], 'srcset' ), $meta, $tag_element['id'] );
 
 				$atts = Utils::get_tag_attributes( $element );
 				if ( ! empty( $atts['srcset'] ) ) {
@@ -1516,26 +1529,6 @@ class Delivery implements Setup {
 		 * @return array
 		 */
 		return apply_filters( "cloudinary_{$tag_element['type']}_tag", $replace, $tag_element );
-	}
-
-	/**
-	 * Remove an attribute from the first tag in an HTML string.
-	 *
-	 * Used before wp_image_add_srcset_and_sizes(), which appends a srcset and does not replace one
-	 * that is already there.
-	 *
-	 * @param string $html      The HTML.
-	 * @param string $attribute The attribute name.
-	 *
-	 * @return string
-	 */
-	public static function remove_tag_attribute( $html, $attribute ) {
-		$processor = new \WP_HTML_Tag_Processor( $html );
-		if ( $processor->next_tag() ) {
-			$processor->remove_attribute( $attribute );
-		}
-
-		return $processor->get_updated_html();
 	}
 
 	/**

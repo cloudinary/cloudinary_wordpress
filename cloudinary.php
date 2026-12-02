@@ -38,29 +38,29 @@ use WP_CLI;
 define( 'CLDN_CORE', __FILE__ );
 define( 'CLDN_PATH', plugin_dir_path( __FILE__ ) );
 
-if ( version_compare( phpversion(), '7.4', '>=' ) ) {
+if ( '' === version_requirement_text() ) {
 	require_once __DIR__ . '/instance.php';
 	register_activation_hook( __FILE__, array( 'Cloudinary\Utils', 'install' ) );
 	register_deactivation_hook( __FILE__, array( 'Cloudinary\Analytics', 'record_deactivation' ) );
 } else { // phpcs:ignore Universal.ControlStructures.DisallowLonelyIf.Found
 	if ( defined( 'WP_CLI' ) ) {
-		WP_CLI::warning( php_version_text() );
+		WP_CLI::warning( version_requirement_text() );
 	} else {
 		add_action( 'admin_notices', __NAMESPACE__ . '\php_version_error' );
 	}
 }
 
 /**
- * Admin notice for incompatible versions of PHP.
+ * Admin notice for incompatible versions of PHP or WordPress.
  */
 function php_version_error() {
 	if ( function_exists( 'wp_admin_notice' ) ) {
-		wp_admin_notice( esc_html( php_version_text() ), array( 'type' => 'error' ) );
+		wp_admin_notice( esc_html( version_requirement_text() ), array( 'type' => 'error' ) );
 
 		return;
 	}
 
-	printf( '<div class="notice notice-error"><p>%s</p></div>', esc_html( php_version_text() ) );
+	printf( '<div class="notice notice-error"><p>%s</p></div>', esc_html( version_requirement_text() ) );
 }
 
 /**
@@ -70,4 +70,33 @@ function php_version_error() {
  */
 function php_version_text() {
 	return __( 'Cloudinary plugin error: Your version of PHP is too old to run this plugin. You must be running PHP 7.4 or higher.', 'cloudinary' );
+}
+
+/**
+ * String describing the minimum WordPress version.
+ *
+ * The plugin header only stops activation from the admin. Sites that update with Composer or a
+ * zip file still load the plugin, so this check stops it before it calls newer core APIs.
+ *
+ * @return string
+ */
+function wp_version_text() {
+	return __( 'Cloudinary plugin error: Your version of WordPress is too old to run this plugin. You must be running WordPress 6.3 or higher.', 'cloudinary' );
+}
+
+/**
+ * Get the message for the first version requirement that is not met.
+ *
+ * @return string An empty string when all requirements are met.
+ */
+function version_requirement_text() {
+	if ( version_compare( phpversion(), '7.4', '<' ) ) {
+		return php_version_text();
+	}
+
+	if ( version_compare( get_bloginfo( 'version' ), '6.3', '<' ) ) {
+		return wp_version_text();
+	}
+
+	return '';
 }

@@ -134,10 +134,16 @@ class Test_WP_Core_APIs extends WP_UnitTestCase {
 	 * @return void
 	 */
 	public function test_remove_tag_attribute_drops_only_that_attribute() {
-		$html = \Cloudinary\Delivery::remove_tag_attribute( '<img src="a.jpg" srcset="a.jpg 300w, b.jpg 600w" alt="srcset">', 'srcset' );
+		$html = Utils::remove_tag_attribute( '<img src="a.jpg" srcset="a.jpg 300w, b.jpg 600w" alt="srcset">', 'srcset' );
 
-		$this->assertSame( '<img src="a.jpg"  alt="srcset">', $html );
-		$this->assertSame( '<p>no img</p>', \Cloudinary\Delivery::remove_tag_attribute( '<p>no img</p>', 'srcset' ) );
+		$this->assertSame(
+			array(
+				'src' => 'a.jpg',
+				'alt' => 'srcset',
+			),
+			Utils::get_tag_attributes( $html )
+		);
+		$this->assertSame( '<p>no img</p>', Utils::remove_tag_attribute( '<p>no img</p>', 'srcset' ) );
 	}
 
 	/**
@@ -146,6 +152,10 @@ class Test_WP_Core_APIs extends WP_UnitTestCase {
 	 * @return void
 	 */
 	public function test_core_auto_sizes_on_a_rebuilt_tag() {
+		if ( ! function_exists( 'wp_img_tag_add_auto_sizes' ) ) {
+			$this->markTestSkipped( 'wp_img_tag_add_auto_sizes() needs WordPress 6.7 or higher.' );
+		}
+
 		$lazy  = \Cloudinary\UI\Component\HTML::build_tag(
 			'img',
 			array(
@@ -254,6 +264,44 @@ class Test_WP_Core_APIs extends WP_UnitTestCase {
 		add_filter( 'cloudinary_lazy_load_in_initial_viewport', '__return_false' );
 
 		$this->assertFalse( $this->get_lazy_load()->is_in_initial_viewport( $this->tag_element( '<img src="1.jpg">', array( 'fetchpriority' => 'high' ) ) ) );
+	}
+
+	/**
+	 * Images with a bypass class do not use up the eager places of the threshold.
+	 *
+	 * @return void
+	 */
+	public function test_bypass_class_images_do_not_count_towards_the_threshold() {
+		add_filter(
+			'wp_omit_loading_attr_threshold',
+			static function () {
+				return 1;
+			}
+		);
+		wp_omit_loading_attr_threshold( true );
+
+		$lazy = $this->get_lazy_load();
+
+		$skipped = $this->tag_element( '<img src="logo.jpg">', array( 'class' => array( 'cld-bypass-lazy' ) ) );
+		$this->assertTrue( $lazy->bypass_lazy_load( false, $skipped ) );
+		$this->assertTrue( $lazy->bypass_lazy_load( false, $this->tag_element( '<img src="hero.jpg">' ) ) );
+		$this->assertFalse( $lazy->bypass_lazy_load( false, $this->tag_element( '<img src="below.jpg">' ) ) );
+	}
+
+	/**
+	 * A plugin update clears the replacement cache, so pages are rebuilt with the new markup.
+	 *
+	 * @return void
+	 */
+	public function test_version_upgrade_clears_the_replacement_cache() {
+		$post_id = self::factory()->post->create();
+		update_post_meta( $post_id, \Cloudinary\Delivery::META_CACHE_KEY, array( 'https' => array( 'a' => 'b' ) ) );
+
+		$delivery = new \Cloudinary\Delivery( \Cloudinary\get_plugin_instance() );
+		$delivery->clear_replacement_cache();
+
+		$this->assertSame( '', get_post_meta( $post_id, \Cloudinary\Delivery::META_CACHE_KEY, true ) );
+		$this->assertNotFalse( has_action( 'cloudinary_version_upgrade', array( $delivery, 'clear_replacement_cache' ) ) );
 	}
 
 	/**

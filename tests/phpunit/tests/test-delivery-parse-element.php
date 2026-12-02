@@ -157,23 +157,42 @@ class Test_Delivery_Parse_Element extends WP_UnitTestCase {
 	}
 
 	/**
-	 * The tag name and attributes are read with the HTML API, so a ">" in a value and an
-	 * unquoted attribute do not break the parsing.
+	 * A tag found in content is read with the HTML API: the tag name is lowercase, an unquoted
+	 * attribute is read, and an encoded value is decoded.
 	 *
 	 * @return void
 	 */
-	public function test_tag_is_parsed_with_the_html_api() {
+	public function test_tag_from_content_is_parsed_with_the_html_api() {
 		$delivery = $this->get_delivery();
 		$url      = $this->seed_known( $delivery );
+		$content  = '<p><IMG src="https:' . $url . '" alt="a &gt; b &amp; c" fetchpriority=high class="one two"></p>';
 
-		$element = $delivery->parse_element( '<IMG src="https:' . $url . '" alt="a > b" fetchpriority=high class="one two">' );
+		$tags    = $delivery->get_media_tags( $content, 'img' );
+		$element = $delivery->parse_element( reset( $tags ), $content );
 
 		$this->assertSame( 'img', $element['tag'] );
 		$this->assertSame( 'image', $element['type'] );
 		$this->assertSame( self::$attachment_id, $element['id'] );
-		$this->assertSame( 'a > b', $element['atts']['alt'] );
+		$this->assertSame( 'a > b & c', $element['atts']['alt'] );
 		$this->assertSame( 'high', $element['atts']['fetchpriority'] );
 		$this->assertSame( array( 'one', 'two' ), $element['atts']['class'] );
+	}
+
+	/**
+	 * A raw ">" in a value makes get_media_tags() cut the tag short. The incomplete tag is skipped,
+	 * so no broken markup is built from it.
+	 *
+	 * @return void
+	 */
+	public function test_tag_cut_short_by_a_raw_greater_than_is_skipped() {
+		$delivery = $this->get_delivery();
+		$url      = $this->seed_known( $delivery );
+		$content  = '<p><img alt="a > b" src="https:' . $url . '"></p>';
+
+		$tags = $delivery->get_media_tags( $content, 'img' );
+
+		$this->assertSame( '<img alt="a >', reset( $tags ) );
+		$this->assertNull( $delivery->parse_element( reset( $tags ), $content ) );
 	}
 
 	/**

@@ -192,6 +192,23 @@ class Utils {
 	}
 
 	/**
+	 * Remove an attribute from the first tag in an HTML string.
+	 *
+	 * @param string $html      The HTML.
+	 * @param string $attribute The attribute name.
+	 *
+	 * @return string
+	 */
+	public static function remove_tag_attribute( $html, $attribute ) {
+		$processor = new \WP_HTML_Tag_Processor( (string) $html );
+		if ( $processor->next_tag() ) {
+			$processor->remove_attribute( $attribute );
+		}
+
+		return $processor->get_updated_html();
+	}
+
+	/**
 	 * Get the depth of an array.
 	 *
 	 * @param array $data The array to check.

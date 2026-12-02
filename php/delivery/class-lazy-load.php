@@ -102,11 +102,6 @@ class Lazy_Load extends Delivery_Feature {
 			$bypass = true;
 		}
 
-		// Do not lazy load the images that are likely to show above the fold.
-		if ( ! $bypass && $this->is_in_initial_viewport( $tag_element ) ) {
-			$bypass = true;
-		}
-
 		/**
 		 * Filter the classes that bypass lazy loading.
 		 *
@@ -135,6 +130,12 @@ class Lazy_Load extends Delivery_Feature {
 			$bypass = true;
 		}
 
+		// Do not lazy load the images that are likely to show above the fold. This runs last, so the
+		// images bypassed above do not count towards the threshold.
+		if ( ! $bypass && $this->is_in_initial_viewport( $tag_element ) ) {
+			$bypass = true;
+		}
+
 		return $bypass;
 	}
 
@@ -150,7 +151,7 @@ class Lazy_Load extends Delivery_Feature {
 	 * @return bool
 	 */
 	public function is_in_initial_viewport( $tag_element ) {
-		if ( empty( $tag_element['tag'] ) || 'img' !== $tag_element['tag'] || Utils::is_admin() || Utils::is_frontend_ajax() ) {
+		if ( empty( $tag_element['tag'] ) || 'img' !== $tag_element['tag'] ) {
 			return false;
 		}
 
@@ -158,6 +159,10 @@ class Lazy_Load extends Delivery_Feature {
 		$original = isset( $tag_element['original'] ) ? $tag_element['original'] : '';
 		if ( '' !== $original && isset( $checked[ $original ] ) ) {
 			return $checked[ $original ];
+		}
+
+		if ( Utils::is_admin() || Utils::is_frontend_ajax() ) {
+			return false;
 		}
 
 		$atts          = isset( $tag_element['atts'] ) ? $tag_element['atts'] : array();

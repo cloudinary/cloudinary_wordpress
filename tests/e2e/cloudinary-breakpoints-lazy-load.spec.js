@@ -133,16 +133,17 @@ function attachmentWidths( attachmentId ) {
  *
  * @param {import('@playwright/test').Browser} browser
  * @param {string}                             baseURL
+ * @param {string}                             [postLink] Post to load. Defaults to the lazy fixture post.
  * @return {Promise<{ attrs: Record<string, string>, html: string }>} Image attributes and the page HTML.
  */
-async function serverMarkup( browser, baseURL ) {
+async function serverMarkup( browser, baseURL, postLink = created.postLink ) {
 	const context = await browser.newContext( {
 		baseURL,
 		javaScriptEnabled: false,
 	} );
 	try {
 		const page = await context.newPage();
-		await page.goto( created.postLink );
+		await page.goto( postLink );
 		const img = page
 			.locator( `.wp-block-image img.wp-image-${ created.attachmentId }` )
 			.first();
@@ -202,10 +203,24 @@ test.describe(
 				},
 			} );
 
+			// The same image with no loading hint, as the first image of the
+			// content. WordPress counts it as above the fold.
+			const eagerPost = await requestUtils.rest( {
+				method: 'POST',
+				path: '/wp/v2/posts',
+				data: {
+					status: 'publish',
+					title: `Cloudinary above the fold e2e ${ Date.now() }`,
+					content: content.replace( ' loading="lazy"', '' ),
+				},
+			} );
+
 			created = {
 				postId: post.id,
+				eagerPostId: eagerPost.id,
 				attachmentId: media.id,
 				postLink: post.link,
+				eagerPostLink: eagerPost.link,
 			};
 
 			// Same reason as the image delivery spec: sync synchronously
@@ -221,12 +236,12 @@ test.describe(
 			if ( ! created ) {
 				return;
 			}
-			const { postId, attachmentId } = created;
+			const { postId, eagerPostId, attachmentId } = created;
 			created = null;
 
 			// WP-CLI rather than REST for the same reason as the image
 			// delivery spec: `force=true` on a `?rest_route=` URL is fragile.
-			for ( const id of [ postId, attachmentId ] ) {
+			for ( const id of [ postId, eagerPostId, attachmentId ] ) {
 				try {
 					wpCli( [ 'post', 'delete', String( id ), '--force' ] );
 				} catch ( e ) {
@@ -361,6 +376,26 @@ test.describe(
 				/^https:\/\/res\.cloudinary\.com\//
 			);
 			expectCloudinaryUrl( await img.getAttribute( 'src' ), cloudName );
+		} );
+
+		test( 'lazy load skips the first image above the fold', async ( {
+			browser,
+			baseURL,
+		} ) => {
+			configure( { breakpoints: true, lazyLoad: true } );
+
+			const { attrs } = await serverMarkup(
+				browser,
+				baseURL,
+				created.eagerPostLink
+			);
+
+			// WordPress does not lazy load the first content images, so the
+			// plugin serves the Cloudinary URL straight from the server.
+			expect( attrs[ 'data-cloudinary' ] ).toBeUndefined();
+			expect( attrs.loading ).toBeUndefined();
+			expectCloudinaryUrl( attrs.src, cloudName );
+			expect( attrs[ 'data-public-id' ] ).toBeTruthy();
 		} );
 
 		test( 'disabling lazy load removes the placeholder markup', async ( {
