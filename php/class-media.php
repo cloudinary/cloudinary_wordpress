@@ -475,10 +475,7 @@ class Media extends Settings_Component implements Setup {
 	public function get_attachment_file_size( $attachment_id ) {
 
 		$callback = 'get_attached_file';
-		if (
-			function_exists( 'wp_get_original_image_path' )
-			&& wp_attachment_is_image( $attachment_id )
-		) {
+		if ( wp_attachment_is_image( $attachment_id ) ) {
 			$callback = 'wp_get_original_image_path';
 		}
 
@@ -509,7 +506,7 @@ class Media extends Settings_Component implements Setup {
 	public function get_upload_file_path( $attachment_id ) {
 		/** This filter is documented in php/connect/class-api.php */
 		$use_original = apply_filters( 'cloudinary_use_original_image', true, $attachment_id );
-		if ( $use_original && function_exists( 'wp_get_original_image_path' ) && wp_attachment_is_image( $attachment_id ) ) {
+		if ( $use_original && wp_attachment_is_image( $attachment_id ) ) {
 			return wp_get_original_image_path( $attachment_id );
 		}
 

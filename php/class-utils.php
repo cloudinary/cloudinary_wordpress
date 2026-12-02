@@ -545,15 +545,7 @@ class Utils {
 	 * @param string $javascript Inline JavaScript code.
 	 */
 	public static function print_inline_tag( $javascript ) {
-		if ( function_exists( 'wp_print_inline_script_tag' ) ) {
-			wp_print_inline_script_tag( $javascript );
-
-			return;
-		}
-
-		$javascript = "\n" . trim( $javascript, "\n\r " ) . "\n";
-
-		printf( "<script type='text/javascript'>%s</script>\n", $javascript ); // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped
+		wp_print_inline_script_tag( $javascript );
 	}
 
 	/**
@@ -768,13 +760,7 @@ class Utils {
 	 * @return WP_Post|null
 	 */
 	public static function get_post_parent( $post = null ) {
-		// get_post_parent() was added in WP 6.0; keep a fallback for older supported versions.
-		if ( is_callable( 'get_post_parent' ) ) { // @phpstan-ignore function.alreadyNarrowedType
-			return get_post_parent( $post );
-		}
-
-		$wp_post = get_post( $post ); // @phpstan-ignore deadCode.unreachable
-		return ! empty( $wp_post->post_parent ) ? get_post( $wp_post->post_parent ) : null;
+		return get_post_parent( $post );
 	}
 
 	/**

@@ -4,6 +4,8 @@
  * Plugin URI: https://cloudinary.com/documentation/wordpress_integration
  * Description: With the Cloudinary plugin, you can upload and manage your media assets in the cloud, then deliver them to your users through a fast content delivery network, improving your website’s loading speed and overall user experience. Apply multiple transformations and take advantage of a full digital asset management solution without leaving WordPress.
  * Version: STABLETAG
+ * Requires at least: 6.3
+ * Requires PHP: 7.4
  * Author:  Cloudinary Ltd., XWP
  * Author URI: https://cloudinary.com/
  * License: GPLv2+
@@ -52,7 +54,13 @@ if ( version_compare( phpversion(), '7.4', '>=' ) ) {
  * Admin notice for incompatible versions of PHP.
  */
 function php_version_error() {
-	printf( '<div class="error"><p>%s</p></div>', esc_html( php_version_text() ) );
+	if ( function_exists( 'wp_admin_notice' ) ) {
+		wp_admin_notice( esc_html( php_version_text() ), array( 'type' => 'error' ) );
+
+		return;
+	}
+
+	printf( '<div class="notice notice-error"><p>%s</p></div>', esc_html( php_version_text() ) );
 }
 
 /**
