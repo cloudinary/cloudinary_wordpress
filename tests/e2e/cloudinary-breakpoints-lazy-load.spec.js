@@ -268,8 +268,10 @@ test.describe(
 				}
 			}
 
+			// The image is natively lazy loaded, so WordPress 6.7+ prefixes
+			// `auto`, and the rebuilt tag keeps it.
 			expect( attrs.sizes ).toBe(
-				`(max-width: ${ FIXTURE_WIDTH }px) 100vw, ${ FIXTURE_WIDTH }px`
+				`auto, (max-width: ${ FIXTURE_WIDTH }px) 100vw, ${ FIXTURE_WIDTH }px`
 			);
 		} );
 
