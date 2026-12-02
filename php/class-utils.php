@@ -144,11 +144,9 @@ class Utils {
 	 * @return array
 	 */
 	public static function get_tag_attributes( $tag ) {
-		$tag    = strstr( $tag, ' ', false );
-		$tag    = trim( $tag, '> ' );
-		$args   = shortcode_parse_atts( $tag );
+		$parsed = self::parse_html_tag( (string) $tag );
 		$return = array();
-		foreach ( $args as $key => $value ) {
+		foreach ( $parsed['atts'] as $key => $value ) {
 			if ( is_int( $key ) ) {
 				$return[ $value ] = 'true';
 				continue;
@@ -157,6 +155,40 @@ class Utils {
 		}
 
 		return $return;
+	}
+
+	/**
+	 * Parse the first HTML tag in a string with the WordPress HTML API.
+	 *
+	 * Attribute names are lowercase and values are decoded. Boolean attributes use numeric keys,
+	 * the same as shortcode_parse_atts(), so Component::build_attributes() writes them back as is.
+	 *
+	 * @param string $html The HTML that starts with the tag.
+	 *
+	 * @return array{tag: string, atts: array<int|string, string>}
+	 */
+	public static function parse_html_tag( $html ) {
+		$parsed    = array(
+			'tag'  => '',
+			'atts' => array(),
+		);
+		$processor = new \WP_HTML_Tag_Processor( (string) $html );
+		if ( ! $processor->next_tag() ) {
+			return $parsed;
+		}
+
+		$parsed['tag'] = strtolower( $processor->get_tag() );
+		$names         = $processor->get_attribute_names_with_prefix( '' );
+		foreach ( (array) $names as $name ) {
+			$value = $processor->get_attribute( $name );
+			if ( true === $value ) {
+				$parsed['atts'][] = $name;
+				continue;
+			}
+			$parsed['atts'][ $name ] = (string) $value;
+		}
+
+		return $parsed;
 	}
 
 	/**

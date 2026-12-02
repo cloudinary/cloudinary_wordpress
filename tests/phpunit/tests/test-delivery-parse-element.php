@@ -157,6 +157,35 @@ class Test_Delivery_Parse_Element extends WP_UnitTestCase {
 	}
 
 	/**
+	 * The tag name and attributes are read with the HTML API, so a ">" in a value and an
+	 * unquoted attribute do not break the parsing.
+	 *
+	 * @return void
+	 */
+	public function test_tag_is_parsed_with_the_html_api() {
+		$delivery = $this->get_delivery();
+		$url      = $this->seed_known( $delivery );
+
+		$element = $delivery->parse_element( '<IMG src="https:' . $url . '" alt="a > b" fetchpriority=high class="one two">' );
+
+		$this->assertSame( 'img', $element['tag'] );
+		$this->assertSame( 'image', $element['type'] );
+		$this->assertSame( self::$attachment_id, $element['id'] );
+		$this->assertSame( 'a > b', $element['atts']['alt'] );
+		$this->assertSame( 'high', $element['atts']['fetchpriority'] );
+		$this->assertSame( array( 'one', 'two' ), $element['atts']['class'] );
+	}
+
+	/**
+	 * A string that is not a tag is skipped.
+	 *
+	 * @return void
+	 */
+	public function test_non_tag_is_skipped() {
+		$this->assertNull( $this->get_delivery()->parse_element( 'not a tag' ) );
+	}
+
+	/**
 	 * A Cloudinary src for a public ID Delivery doesn't know is left alone.
 	 *
 	 * @return void

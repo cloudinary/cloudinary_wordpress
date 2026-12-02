@@ -1455,7 +1455,7 @@ class Delivery implements Setup {
 				$meta['cloudinary_id']             = $relationship->public_id;
 				$meta['transformations']           = $tag_element['transformations'];
 				// Add new srcset.
-				$element = wp_image_add_srcset_and_sizes( $tag_element['original'], $meta, $tag_element['id'] );
+				$element = wp_image_add_srcset_and_sizes( self::remove_tag_attribute( $tag_element['original'], 'srcset' ), $meta, $tag_element['id'] );
 
 				$atts = Utils::get_tag_attributes( $element );
 				if ( ! empty( $atts['srcset'] ) ) {
@@ -1500,6 +1500,26 @@ class Delivery implements Setup {
 		 * @return array
 		 */
 		return apply_filters( "cloudinary_{$tag_element['type']}_tag", $replace, $tag_element );
+	}
+
+	/**
+	 * Remove an attribute from the first tag in an HTML string.
+	 *
+	 * Used before wp_image_add_srcset_and_sizes(), which appends a srcset and does not replace one
+	 * that is already there.
+	 *
+	 * @param string $html      The HTML.
+	 * @param string $attribute The attribute name.
+	 *
+	 * @return string
+	 */
+	public static function remove_tag_attribute( $html, $attribute ) {
+		$processor = new \WP_HTML_Tag_Processor( $html );
+		if ( $processor->next_tag() ) {
+			$processor->remove_attribute( $attribute );
+		}
+
+		return $processor->get_updated_html();
 	}
 
 	/**
@@ -1560,12 +1580,13 @@ class Delivery implements Setup {
 			'height'                    => 0,
 			'base_url'                  => '',
 		);
-		// Cleanup element.
-		$element = trim( $element, '</>' );
-
 		// Break element up.
-		$attributes         = shortcode_parse_atts( $element );
-		$tag_element['tag'] = array_shift( $attributes );
+		$parsed             = Utils::parse_html_tag( $element );
+		$attributes         = $parsed['atts'];
+		$tag_element['tag'] = $parsed['tag'];
+		if ( '' === $tag_element['tag'] ) {
+			return null;
+		}
 
 		// Skip audio source tags.
 		if ( ! empty( $attributes['type'] ) && 0 === strpos( $attributes['type'], 'audio/' ) && 'source' === $tag_element['tag'] ) {
