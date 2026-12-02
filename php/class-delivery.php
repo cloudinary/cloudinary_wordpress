@@ -1482,6 +1482,11 @@ class Delivery implements Setup {
 		// Setup new tag.
 		$replace = HTML::build_tag( $tag_element['tag'], $tag_element['atts'] );
 
+		// The tag is rebuilt after core adds sizes="auto" to lazy loaded images (WP 6.7+), so add it back.
+		if ( 'img' === $tag_element['tag'] && function_exists( 'wp_img_tag_add_auto_sizes' ) ) {
+			$replace = wp_img_tag_add_auto_sizes( $replace );
+		}
+
 		// If the original tag used single quotes, we need to use them in the new tag.
 		$single_quotes = (bool) preg_match( '/=\s*\'/', $tag_element['original'] );
 		if ( $single_quotes ) {

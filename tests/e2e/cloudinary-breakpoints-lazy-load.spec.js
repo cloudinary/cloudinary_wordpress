@@ -184,9 +184,12 @@ test.describe(
 				data: fs.readFileSync( FIXTURE_PATH ),
 			} );
 
+			// loading="lazy" marks the image as below the fold. Without it, the
+			// plugin follows WordPress core and does not lazy load the first
+			// images in the content.
 			const content =
 				`<!-- wp:image {"id":${ media.id }} -->\n` +
-				`<figure class="wp-block-image"><img src="${ media.source_url }" alt="" class="wp-image-${ media.id }"/></figure>\n` +
+				`<figure class="wp-block-image"><img src="${ media.source_url }" alt="" class="wp-image-${ media.id }" loading="lazy"/></figure>\n` +
 				`<!-- /wp:image -->`;
 
 			const post = await requestUtils.rest( {

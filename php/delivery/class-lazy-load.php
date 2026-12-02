@@ -36,6 +36,20 @@ class Lazy_Load extends Delivery_Feature {
 	protected $enable_slug = 'use_lazy_load';
 
 	/**
+	 * The initial viewport results, keyed by the original tag.
+	 *
+	 * @var array<string, bool>
+	 */
+	protected $viewport_checked = array();
+
+	/**
+	 * The number of images without a loading hint that were checked for the initial viewport.
+	 *
+	 * @var int
+	 */
+	protected $viewport_count = 0;
+
+	/**
 	 * Lazy_Load constructor.
 	 *
 	 * @param \Cloudinary\Plugin $plugin The main instance of the plugin.
@@ -88,6 +102,11 @@ class Lazy_Load extends Delivery_Feature {
 			$bypass = true;
 		}
 
+		// Do not lazy load the images that are likely to show above the fold.
+		if ( ! $bypass && $this->is_in_initial_viewport( $tag_element ) ) {
+			$bypass = true;
+		}
+
 		/**
 		 * Filter the classes that bypass lazy loading.
 		 *
@@ -117,6 +136,61 @@ class Lazy_Load extends Delivery_Feature {
 		}
 
 		return $bypass;
+	}
+
+	/**
+	 * Check if an image tag is likely to show in the initial viewport.
+	 *
+	 * This follows the decisions of WordPress core: an image marked with fetchpriority="high" is the
+	 * LCP candidate, and an image marked with loading="lazy" is below the fold. Any other image
+	 * counts towards the wp_omit_loading_attr_threshold, in document order.
+	 *
+	 * @param array $tag_element The tag element.
+	 *
+	 * @return bool
+	 */
+	public function is_in_initial_viewport( $tag_element ) {
+		if ( empty( $tag_element['tag'] ) || 'img' !== $tag_element['tag'] || Utils::is_admin() || Utils::is_frontend_ajax() ) {
+			return false;
+		}
+
+		$checked  = &$this->viewport_checked;
+		$original = isset( $tag_element['original'] ) ? $tag_element['original'] : '';
+		if ( '' !== $original && isset( $checked[ $original ] ) ) {
+			return $checked[ $original ];
+		}
+
+		$atts          = isset( $tag_element['atts'] ) ? $tag_element['atts'] : array();
+		$loading       = isset( $atts['loading'] ) ? strtolower( (string) $atts['loading'] ) : '';
+		$fetchpriority = isset( $atts['fetchpriority'] ) ? strtolower( (string) $atts['fetchpriority'] ) : '';
+
+		if ( 'high' === $fetchpriority ) {
+			$in_viewport = true;
+		} elseif ( 'lazy' === $loading || 'low' === $fetchpriority ) {
+			$in_viewport = false;
+		} else {
+			$in_viewport = $this->viewport_count < wp_omit_loading_attr_threshold();
+			++$this->viewport_count;
+		}
+
+		/**
+		 * Filter if an image is in the initial viewport. Images in the initial viewport are not lazy loaded.
+		 *
+		 * @hook   cloudinary_lazy_load_in_initial_viewport
+		 * @since  3.3.10
+		 *
+		 * @param bool  $in_viewport True if the image is likely to show above the fold.
+		 * @param array $tag_element The tag element.
+		 *
+		 * @return bool
+		 */
+		$in_viewport = (bool) apply_filters( 'cloudinary_lazy_load_in_initial_viewport', $in_viewport, $tag_element );
+
+		if ( '' !== $original ) {
+			$checked[ $original ] = $in_viewport;
+		}
+
+		return $in_viewport;
 	}
 
 	/**

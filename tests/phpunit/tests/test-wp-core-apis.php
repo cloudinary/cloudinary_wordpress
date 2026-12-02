@@ -2,12 +2,13 @@
 /**
  * Tests for the code that uses the WordPress 6.3+ core APIs.
  *
- * Covers the HTML API tag parsing in Utils and Delivery, and the front end attributes that the
- * content filter adds.
+ * Covers the HTML API tag parsing in Utils and Delivery, the front end attributes that the content
+ * filter adds, and the initial viewport check that keeps above the fold images out of lazy loading.
  *
  * @package Cloudinary
  */
 
+use Cloudinary\Delivery\Lazy_Load;
 use Cloudinary\Media\Filter;
 use Cloudinary\Utils;
 
@@ -15,6 +16,45 @@ use Cloudinary\Utils;
  * Covers the WordPress core API adoption.
  */
 class Test_WP_Core_APIs extends WP_UnitTestCase {
+
+	/**
+	 * Reset the filters after each test.
+	 *
+	 * @return void
+	 */
+	public function tear_down() {
+		remove_all_filters( 'wp_omit_loading_attr_threshold' );
+		remove_all_filters( 'cloudinary_lazy_load_in_initial_viewport' );
+		wp_omit_loading_attr_threshold( true );
+		parent::tear_down();
+	}
+
+	/**
+	 * Build a Lazy_Load instance without running its constructor, which needs a connected plugin.
+	 *
+	 * @return Lazy_Load
+	 */
+	protected function get_lazy_load() {
+		$reflection = new ReflectionClass( Lazy_Load::class );
+
+		return $reflection->newInstanceWithoutConstructor();
+	}
+
+	/**
+	 * Build an img tag element like Delivery::parse_element() does.
+	 *
+	 * @param string $original The original tag.
+	 * @param array  $atts     The attributes.
+	 *
+	 * @return array
+	 */
+	protected function tag_element( $original, array $atts = array() ) {
+		return array(
+			'tag'      => 'img',
+			'original' => $original,
+			'atts'     => array_merge( array( 'class' => array() ), $atts ),
+		);
+	}
 
 	/**
 	 * The HTML API parser decodes values, keeps boolean attributes, and reads the tag name.
@@ -83,6 +123,28 @@ class Test_WP_Core_APIs extends WP_UnitTestCase {
 	}
 
 	/**
+	 * Core adds "auto" to the sizes of a lazy loaded image that Delivery rebuilt, and skips eager ones.
+	 *
+	 * @return void
+	 */
+	public function test_core_auto_sizes_on_a_rebuilt_tag() {
+		$lazy  = \Cloudinary\UI\Component\HTML::build_tag(
+			'img',
+			array(
+				'src'     => 'https://res.cloudinary.com/test-cloud/a.jpg',
+				'width'   => '300',
+				'loading' => 'lazy',
+				'srcset'  => 'https://res.cloudinary.com/test-cloud/a.jpg 300w',
+				'sizes'   => '(max-width: 300px) 100vw, 300px',
+			)
+		);
+		$eager = str_replace( 'loading="lazy"', 'fetchpriority="high"', $lazy );
+
+		$this->assertSame( 'auto, (max-width: 300px) 100vw, 300px', Utils::get_tag_attributes( wp_img_tag_add_auto_sizes( $lazy ) )['sizes'] );
+		$this->assertSame( $eager, wp_img_tag_add_auto_sizes( $eager ) );
+	}
+
+	/**
 	 * A class is added to a tag without one, and the tag stays valid without a self closing slash.
 	 *
 	 * @return void
@@ -105,5 +167,86 @@ class Test_WP_Core_APIs extends WP_UnitTestCase {
 		$tag    = $filter->add_front_end_attributes( '<img class="hero" src="https://example.com/a.jpg" />', 12 );
 
 		$this->assertSame( 'hero', Utils::get_tag_attributes( $tag )['class'] );
+	}
+
+	/**
+	 * The first images up to the core threshold are in the initial viewport.
+	 *
+	 * @return void
+	 */
+	public function test_initial_viewport_follows_the_core_threshold() {
+		add_filter(
+			'wp_omit_loading_attr_threshold',
+			static function () {
+				return 2;
+			}
+		);
+		wp_omit_loading_attr_threshold( true );
+
+		$lazy = $this->get_lazy_load();
+
+		$this->assertTrue( $lazy->is_in_initial_viewport( $this->tag_element( '<img src="1.jpg">' ) ) );
+		$this->assertTrue( $lazy->is_in_initial_viewport( $this->tag_element( '<img src="2.jpg">' ) ) );
+		$this->assertFalse( $lazy->is_in_initial_viewport( $this->tag_element( '<img src="3.jpg">' ) ) );
+		// The same tag gives the same result.
+		$this->assertTrue( $lazy->is_in_initial_viewport( $this->tag_element( '<img src="1.jpg">' ) ) );
+	}
+
+	/**
+	 * The core loading hints decide first, and do not count towards the threshold.
+	 *
+	 * @return void
+	 */
+	public function test_initial_viewport_follows_the_core_hints() {
+		add_filter(
+			'wp_omit_loading_attr_threshold',
+			static function () {
+				return 1;
+			}
+		);
+		wp_omit_loading_attr_threshold( true );
+
+		$lazy = $this->get_lazy_load();
+
+		$this->assertFalse( $lazy->is_in_initial_viewport( $this->tag_element( '<img src="lazy.jpg">', array( 'loading' => 'lazy' ) ) ) );
+		$this->assertFalse( $lazy->is_in_initial_viewport( $this->tag_element( '<img src="low.jpg">', array( 'fetchpriority' => 'low' ) ) ) );
+		$this->assertTrue( $lazy->is_in_initial_viewport( $this->tag_element( '<img src="high.jpg">', array( 'fetchpriority' => 'high' ) ) ) );
+		$this->assertTrue( $lazy->is_in_initial_viewport( $this->tag_element( '<img src="first.jpg">' ) ) );
+		$this->assertFalse( $lazy->is_in_initial_viewport( $this->tag_element( '<img src="second.jpg">' ) ) );
+	}
+
+	/**
+	 * Only img tags are checked.
+	 *
+	 * @return void
+	 */
+	public function test_initial_viewport_ignores_other_tags() {
+		$element        = $this->tag_element( '<source srcset="a.jpg">' );
+		$element['tag'] = 'source';
+
+		$this->assertFalse( $this->get_lazy_load()->is_in_initial_viewport( $element ) );
+	}
+
+	/**
+	 * The result can be filtered.
+	 *
+	 * @return void
+	 */
+	public function test_initial_viewport_is_filterable() {
+		add_filter( 'cloudinary_lazy_load_in_initial_viewport', '__return_false' );
+
+		$this->assertFalse( $this->get_lazy_load()->is_in_initial_viewport( $this->tag_element( '<img src="1.jpg">', array( 'fetchpriority' => 'high' ) ) ) );
+	}
+
+	/**
+	 * Above the fold images bypass the Cloudinary lazy load.
+	 *
+	 * @return void
+	 */
+	public function test_bypass_lazy_load_for_the_lcp_candidate() {
+		$lazy = $this->get_lazy_load();
+
+		$this->assertTrue( $lazy->bypass_lazy_load( false, $this->tag_element( '<img src="hero.jpg">', array( 'fetchpriority' => 'high' ) ) ) );
+		$this->assertFalse( $lazy->bypass_lazy_load( false, $this->tag_element( '<img src="below.jpg">', array( 'loading' => 'lazy' ) ) ) );
 	}
 }
