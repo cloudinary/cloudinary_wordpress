@@ -1201,12 +1201,23 @@ class Delivery implements Setup {
 
 		// Update the post meta cache.
 		if ( is_singular() ) {
-			$has_cache          = array();
-			$has_cache[ $type ] = $replacements;
-			update_post_meta( get_the_ID(), self::META_CACHE_KEY, $has_cache );
+			$this->update_context_cache( $type, $replacements );
 		}
 
 		return $replacements;
+	}
+
+	/**
+	 * Save the replacements to the post meta cache of the current post.
+	 *
+	 * @param string $type         The cache type (http, https or amp).
+	 * @param array  $replacements The replacements, keyed by the original tag or URL.
+	 */
+	protected function update_context_cache( $type, $replacements ) {
+		$has_cache          = array();
+		$has_cache[ $type ] = $replacements;
+		// update_post_meta() unslashes the value, which would drop the backslashes in the tags.
+		update_post_meta( get_the_ID(), self::META_CACHE_KEY, wp_slash( $has_cache ) );
 	}
 
 	/**

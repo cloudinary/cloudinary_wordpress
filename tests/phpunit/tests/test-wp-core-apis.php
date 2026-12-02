@@ -83,6 +83,24 @@ class Test_WP_Core_APIs extends WP_UnitTestCase {
 	}
 
 	/**
+	 * The replacement cache keeps the backslashes that the HTML API parser now keeps, so a cached
+	 * page renders the same tag as an uncached one.
+	 *
+	 * @return void
+	 */
+	public function test_replacement_cache_keeps_backslashes() {
+		$post_id = self::factory()->post->create();
+		$this->go_to( get_permalink( $post_id ) );
+
+		$delivery = new Test_WP_Core_APIs_Delivery( \Cloudinary\get_plugin_instance() );
+		$tag      = '<img alt="C:\new" src="https://res.cloudinary.com/test-cloud/a.jpg" />';
+		$delivery->update_context_cache( 'https', array( '<img old>' => $tag ) );
+
+		$cache = get_post_meta( $post_id, \Cloudinary\Delivery::META_CACHE_KEY, true );
+		$this->assertSame( $tag, $cache['https']['<img old>'] );
+	}
+
+	/**
 	 * Invalid HTML gives an empty result.
 	 *
 	 * @return void
@@ -248,5 +266,23 @@ class Test_WP_Core_APIs extends WP_UnitTestCase {
 
 		$this->assertTrue( $lazy->bypass_lazy_load( false, $this->tag_element( '<img src="hero.jpg">', array( 'fetchpriority' => 'high' ) ) ) );
 		$this->assertFalse( $lazy->bypass_lazy_load( false, $this->tag_element( '<img src="below.jpg">', array( 'loading' => 'lazy' ) ) ) );
+	}
+}
+
+/**
+ * Delivery with the cache write made public for the test.
+ */
+class Test_WP_Core_APIs_Delivery extends \Cloudinary\Delivery {
+
+	/**
+	 * Save the replacements to the post meta cache.
+	 *
+	 * @param string $type         The cache type.
+	 * @param array  $replacements The replacements.
+	 *
+	 * @return void
+	 */
+	public function update_context_cache( $type, $replacements ) {
+		parent::update_context_cache( $type, $replacements );
 	}
 }
