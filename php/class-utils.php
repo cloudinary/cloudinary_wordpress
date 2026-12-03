@@ -192,6 +192,39 @@ class Utils {
 	}
 
 	/**
+	 * Escape the attribute values that are unchanged from an original tag, so they render as before.
+	 *
+	 * The values from parse_html_tag() are decoded. Component::build_attributes() escapes them again with
+	 * esc_attr(), which does not encode the entities it finds, so a value that shows entity text
+	 * (alt="Use &amp;lt;img&amp;gt;", shown as "Use &lt;img&gt;") would be decoded one level too
+	 * far and render as "Use <img>". Escaping it here with double encoding on restores it.
+	 *
+	 * Values that differ from the original tag are left as they are, as other code may pass them
+	 * already escaped. A value with no "&" is left as is too, as esc_attr() handles it the same way.
+	 *
+	 * @param array  $atts     The attributes to build the tag from.
+	 * @param string $original The original tag the attributes were parsed from.
+	 *
+	 * @return array
+	 */
+	public static function escape_original_attributes( $atts, $original ) {
+		$original_atts = self::parse_html_tag( (string) $original )['atts'];
+		foreach ( $atts as $name => $value ) {
+			if (
+				is_string( $name )
+				&& is_string( $value )
+				&& false !== strpos( $value, '&' )
+				&& isset( $original_atts[ $name ] )
+				&& $original_atts[ $name ] === $value
+			) {
+				$atts[ $name ] = htmlspecialchars( $value, ENT_QUOTES, get_bloginfo( 'charset' ), true );
+			}
+		}
+
+		return $atts;
+	}
+
+	/**
 	 * Remove an attribute from the first tag in an HTML string.
 	 *
 	 * @param string $html      The HTML.

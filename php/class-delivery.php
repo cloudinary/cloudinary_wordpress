@@ -13,6 +13,7 @@ use Cloudinary\Media\Filter;
 use Cloudinary\Media\Global_Transformations;
 use Cloudinary\UI\Component\HTML;
 use Cloudinary\Delivery\Bypass;
+use Cloudinary\Delivery\Lazy_Load;
 use Cloudinary\Relate\Relationship;
 
 /**
@@ -907,7 +908,7 @@ class Delivery implements Setup {
 				$tag_element['atts']['class'][] = 'cld-overwrite';
 			}
 
-			$new_tag = HTML::build_tag( $tag_element['tag'], $tag_element['atts'] );
+			$new_tag = HTML::build_tag( $tag_element['tag'], Utils::escape_original_attributes( $tag_element['atts'], $tag_element['original'] ) );
 			$html    = str_replace( $tag_element['original'], $new_tag, $html );
 		}
 
@@ -1227,6 +1228,12 @@ class Delivery implements Setup {
 	 * @param array  $replacements The replacements, keyed by the original tag or URL.
 	 */
 	protected function update_context_cache( $type, $replacements ) {
+		// Lazy loading of these tags depends on their position on this page, so they are rebuilt on every page.
+		$lazy_load = $this->plugin->get_component( 'lazy_load' );
+		if ( $lazy_load instanceof Lazy_Load ) {
+			$replacements = array_diff_key( $replacements, array_flip( $lazy_load->get_position_dependent_tags() ) );
+		}
+
 		$has_cache          = array();
 		$has_cache[ $type ] = $replacements;
 		// update_post_meta() unslashes the value, which would drop the backslashes in the tags.
@@ -1504,7 +1511,7 @@ class Delivery implements Setup {
 		$tag_element = apply_filters( "cloudinary_pre_{$tag_element['type']}_tag", $tag_element );
 
 		// Setup new tag.
-		$replace = HTML::build_tag( $tag_element['tag'], $tag_element['atts'] );
+		$replace = HTML::build_tag( $tag_element['tag'], Utils::escape_original_attributes( $tag_element['atts'], $tag_element['original'] ) );
 
 		// The tag is rebuilt after core adds sizes="auto" to lazy loaded images (WP 6.7+), so add it back.
 		if ( 'img' === $tag_element['tag'] && function_exists( 'wp_img_tag_add_auto_sizes' ) ) {

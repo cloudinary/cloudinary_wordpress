@@ -305,6 +305,165 @@ class Test_WP_Core_APIs extends WP_UnitTestCase {
 	}
 
 	/**
+	 * Header and template images that core never processed must not use up the eager places of a content
+	 * image core already left eager.
+	 *
+	 * @return void
+	 */
+	public function test_image_left_eager_by_core_is_eager_and_not_counted() {
+		add_filter(
+			'wp_omit_loading_attr_threshold',
+			static function () {
+				return 1;
+			}
+		);
+		wp_omit_loading_attr_threshold( true );
+
+		$lazy = $this->get_lazy_load();
+
+		// A logo and a header image that core never processed use up the threshold.
+		$this->assertTrue( $lazy->is_in_initial_viewport( $this->tag_element( '<img src="logo.png" width="200" height="50">' ) ) );
+		$this->assertFalse( $lazy->is_in_initial_viewport( $this->tag_element( '<img src="header.png" width="1200" height="400">' ) ) );
+
+		// The first content image, which core processed and left without a loading attribute, stays eager.
+		$content = '<img src="first.jpg" width="1200" height="900" decoding="async" class="wp-image-1">';
+		$this->assertTrue( $lazy->is_in_initial_viewport( $this->tag_element( $content ) ) );
+
+		// A content image core lazy loaded stays lazy.
+		$below = '<img src="below.jpg" width="1200" height="900" decoding="async" loading="lazy">';
+		$this->assertFalse( $lazy->is_in_initial_viewport( $this->tag_element( $below, array( 'loading' => 'lazy' ) ) ) );
+	}
+
+	/**
+	 * Core only decides the loading of images with a width and height, and only adds the attribute when native lazy
+	 * loading is on. In both other cases, a missing loading attribute means nothing, so the image is counted.
+	 *
+	 * @return void
+	 */
+	public function test_missing_loading_attribute_only_counts_as_core_decision_when_core_decided() {
+		add_filter(
+			'wp_omit_loading_attr_threshold',
+			static function () {
+				return 0;
+			}
+		);
+		wp_omit_loading_attr_threshold( true );
+
+		$lazy = $this->get_lazy_load();
+
+		// No width and height: core didn't decide, so it is counted, and lazy with a threshold of 0.
+		$this->assertFalse( $lazy->is_in_initial_viewport( $this->tag_element( '<img src="no-size.jpg" decoding="async">' ) ) );
+
+		// Native lazy loading off: core adds no loading attribute anywhere, so it is counted too.
+		add_filter( 'wp_lazy_loading_enabled', '__return_false' );
+		$this->assertFalse( $lazy->is_in_initial_viewport( $this->tag_element( '<img src="a.jpg" width="10" height="10" decoding="async">' ) ) );
+		remove_filter( 'wp_lazy_loading_enabled', '__return_false' );
+	}
+
+	/**
+	 * Only the tags whose result depends on their position on the page are reported, so only those are kept out of
+	 * the replacement cache.
+	 *
+	 * @return void
+	 */
+	public function test_only_position_dependent_tags_are_reported() {
+		add_filter(
+			'wp_omit_loading_attr_threshold',
+			static function () {
+				return 1;
+			}
+		);
+		wp_omit_loading_attr_threshold( true );
+
+		$lazy    = $this->get_lazy_load();
+		$counted = '<img src="logo.png">';
+		$core    = '<img src="first.jpg" width="1200" height="900" decoding="async">';
+		$hinted  = '<img src="hero.jpg" fetchpriority="high">';
+
+		$lazy->is_in_initial_viewport( $this->tag_element( $counted ) );
+		$lazy->is_in_initial_viewport( $this->tag_element( $core ) );
+		$lazy->is_in_initial_viewport( $this->tag_element( $hinted, array( 'fetchpriority' => 'high' ) ) );
+
+		$this->assertSame( array( $counted ), $lazy->get_position_dependent_tags() );
+
+		// A tag whose result the filter changes is reported too, as the filter may depend on the page.
+		add_filter( 'cloudinary_lazy_load_in_initial_viewport', '__return_false' );
+		$filtered = '<img src="other.jpg" width="10" height="10" decoding="async">';
+		$lazy->is_in_initial_viewport( $this->tag_element( $filtered ) );
+		$this->assertContains( $filtered, $lazy->get_position_dependent_tags() );
+	}
+
+	/**
+	 * Position dependent tags are left out of the replacement cache, so they are rebuilt on every page.
+	 *
+	 * @return void
+	 */
+	public function test_replacement_cache_skips_position_dependent_tags() {
+		$post_id = self::factory()->post->create();
+		$this->go_to( get_permalink( $post_id ) );
+
+		$plugin = \Cloudinary\get_plugin_instance();
+		$lazy   = $this->get_lazy_load();
+		$counted = '<img src="logo.png">';
+		$core    = '<img src="first.jpg" width="1200" height="900" decoding="async">';
+		$lazy->is_in_initial_viewport( $this->tag_element( $counted ) );
+		$lazy->is_in_initial_viewport( $this->tag_element( $core ) );
+
+		$previous                           = isset( $plugin->components['lazy_load'] ) ? $plugin->components['lazy_load'] : null;
+		$plugin->components['lazy_load'] = $lazy;
+		try {
+			$delivery = new Test_WP_Core_APIs_Delivery( $plugin );
+			$delivery->update_context_cache(
+				'https',
+				array(
+					$counted => '<img rebuilt-logo>',
+					$core    => '<img rebuilt-first>',
+					'https:' => 'alias',
+				)
+			);
+		} finally {
+			$plugin->components['lazy_load'] = $previous;
+		}
+
+		$cache = get_post_meta( $post_id, \Cloudinary\Delivery::META_CACHE_KEY, true );
+		$this->assertArrayNotHasKey( $counted, $cache['https'] );
+		$this->assertSame( '<img rebuilt-first>', $cache['https'][ $core ] );
+		$this->assertSame( 'alias', $cache['https']['https:'] );
+	}
+
+	/**
+	 * A value that shows entity text keeps its meaning through the parse and rebuild round trip.
+	 *
+	 * @return void
+	 */
+	public function test_unchanged_attributes_keep_their_entities() {
+		$original = '<img src="https://example.com/a.jpg?a=1&amp;b=2" alt="Use &amp;lt;img&amp;gt;" title="Tom &amp; Jerry">';
+		$atts     = Utils::parse_html_tag( $original )['atts'];
+		$this->assertSame( 'Use &lt;img&gt;', $atts['alt'] );
+
+		// The plugin changes the src; the alt and title are unchanged.
+		$atts['src'] = 'https://res.cloudinary.com/demo/a.jpg?x=1&y=2';
+		$built       = \Cloudinary\UI\Component\HTML::build_tag( 'img', Utils::escape_original_attributes( $atts, $original ) );
+
+		$rebuilt = Utils::parse_html_tag( $built )['atts'];
+		$this->assertSame( 'Use &lt;img&gt;', $rebuilt['alt'], 'The alt must still show the entity text, not a real tag.' );
+		$this->assertSame( 'Tom & Jerry', $rebuilt['title'] );
+		$this->assertSame( 'https://res.cloudinary.com/demo/a.jpg?x=1&y=2', $rebuilt['src'] );
+	}
+
+	/**
+	 * A value another filter changed is left as it is, as it may already be escaped.
+	 *
+	 * @return void
+	 */
+	public function test_changed_attributes_are_not_escaped_again() {
+		$original = '<img alt="Old &amp; value">';
+		$atts     = array( 'alt' => 'New &amp; value' );
+
+		$this->assertSame( $atts, Utils::escape_original_attributes( $atts, $original ) );
+	}
+
+	/**
 	 * Above the fold images bypass the Cloudinary lazy load.
 	 *
 	 * @return void
