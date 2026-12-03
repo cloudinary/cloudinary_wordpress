@@ -162,6 +162,9 @@ test.describe( 'Cloudinary upload sync', { tag: '@serial' }, () => {
 		admin,
 		page,
 	} ) => {
+		// Above the default 60s: the sync poll alone may take up to 90s.
+		test.setTimeout( 150_000 );
+
 		// Fresh file names, so no asset from an earlier run applies.
 		const stamp = Date.now();
 		const filenames = FILES.map( ( file ) => {

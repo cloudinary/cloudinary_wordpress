@@ -452,7 +452,9 @@ class Delivery implements Setup {
 		}
 
 		if ( empty( $sized_url ) ) {
-			$sized_url = Utils::get_path_from_url( wp_get_attachment_url( $attachment_id ), true );
+			// The local URL, as get_sized() uses for images. The attachment URL filter could return the Cloudinary URL,
+			// or prepare this sync again from within itself.
+			$sized_url = Utils::get_path_from_url( $this->media->local_url( $attachment_id ), true );
 		}
 		// Write the preserved values with the new relation itself. Restoring them afterwards would go through a deferred save that runs on shutdown, overwriting transformations the relation has just migrated out of post meta.
 		self::create_size_relation( $attachment_id, $sized_url, $wh, $base, $preserve );

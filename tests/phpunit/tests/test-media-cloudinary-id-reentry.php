@@ -3,20 +3,26 @@
  * Tests for the re-entry guard in Cloudinary\Media::cloudinary_id(), and the cleanup of the errors left by that loop.
  *
  * For an attachment that isn't synced yet, cloudinary_id() prepares its sync, which runs the "delivery" sync type.
- * For a file without dimensions (PDF, audio, documents), Delivery::create_delivery() has no sized URL and asks for
- * wp_get_attachment_url() instead. In the admin, that goes through Media::attachment_url(), which calls
+ * For a file without dimensions (PDF, SVG, documents, audio), Delivery::create_delivery() has no sized URL and asked
+ * for wp_get_attachment_url() instead. In the admin, that goes through Media::attachment_url(), which calls
  * cloudinary_id() again for the same attachment. The "delivery" signature is only saved once create_delivery()
  * returns, so every nested call prepared the sync again, until the loop guard in Sync::validate_sync_type() flagged
  * the attachment with a sync error and it was never synced. See GitHub issue #1397.
+ *
+ * Two guards now prevent it, each tested on its own: create_delivery() reads the local URL directly, and
+ * cloudinary_id() answers a nested call for an attachment whose sync it is preparing with a placeholder.
  *
  * @package Cloudinary
  */
 
 use Cloudinary\Connect;
+use Cloudinary\Relate\Relationship;
 use Cloudinary\Sync;
+use Cloudinary\Utils;
 
 /**
- * Covers Media::cloudinary_id() for attachments without dimensions, and Sync::clear_delivery_loop_errors().
+ * Covers Media::cloudinary_id() and Delivery::create_delivery() for attachments without dimensions, and
+ * Sync::clear_delivery_loop_errors().
  */
 class Test_Media_Cloudinary_Id_Reentry extends WP_UnitTestCase {
 
@@ -123,7 +129,7 @@ class Test_Media_Cloudinary_Id_Reentry extends WP_UnitTestCase {
 		$attachment_id = $this->create_attachment( 'sample.pdf', self::PDF );
 		$this->assertEmpty( wp_get_attachment_metadata( $attachment_id )['width'] ?? null, 'The PDF must have no width, so create_delivery() falls back to its URL.' );
 
-		// Each call to create_delivery() is one round of the loop.
+		// Each check of the "delivery" sync type is one round of the loop.
 		$rounds = 0;
 		add_filter(
 			'cloudinary_sync_type_retry_limit',
@@ -230,6 +236,85 @@ class Test_Media_Cloudinary_Id_Reentry extends WP_UnitTestCase {
 		$this->assertEmpty( get_post_meta( $attachment_id, Sync::META_KEYS['sync_error'], true ) );
 		$this->assertNotEmpty( $cloudinary_id, 'The outer call must return the real Cloudinary ID, not the placeholder.' );
 		$this->assertSame( $cloudinary_id, $media->cloudinary_id( $attachment_id ), 'Later calls must get the real Cloudinary ID too.' );
+	}
+
+	/**
+	 * A call to cloudinary_id() for an attachment whose sync it is already preparing must not prepare it again, however
+	 * the call is reached.
+	 *
+	 * @return void
+	 */
+	public function test_a_nested_call_does_not_prepare_the_sync_again() {
+		$this->get_sync();
+		$media = $this->get_media();
+
+		$attachment_id = $this->create_attachment( 'sample.pdf', self::PDF );
+
+		// Call cloudinary_id() from within the sync preparation, and track how deep the preparations nest. Stop at 3,
+		// so the test ends even without the guard.
+		$depth     = 0;
+		$max_depth = 0;
+		$nested    = array();
+		add_filter(
+			'cloudinary_sync_type_retry_limit',
+			function ( $limit, $type, $id ) use ( $media, $attachment_id, &$depth, &$max_depth, &$nested ) {
+				if ( $attachment_id === $id && $depth < 3 ) {
+					++$depth;
+					$max_depth = max( $max_depth, $depth );
+					$nested[]  = $media->cloudinary_id( $id );
+					--$depth;
+				}
+
+				return $limit;
+			},
+			10,
+			3
+		);
+
+		$media->cloudinary_id( $attachment_id );
+
+		$this->assertNotEmpty( $nested, 'The sync preparation should have made the nested call.' );
+		$this->assertSame( 1, $max_depth, 'The nested call must not prepare the sync again.' );
+		foreach ( $nested as $cloudinary_id ) {
+			$this->assertFalse( $cloudinary_id, 'The nested call must get the placeholder, so the local URL is used.' );
+		}
+	}
+
+	/**
+	 * The "delivery" sync type must save the local path of a file without dimensions, even when the attachment URL
+	 * filter returns its Cloudinary URL.
+	 *
+	 * @return void
+	 */
+	public function test_delivery_saves_the_local_path_of_a_file_without_dimensions() {
+		// Let cloudinary_id() return the real ID, as in test_the_outer_call_still_gets_the_cloudinary_id().
+		add_filter(
+			'cloudinary_sync_base_struct',
+			function ( $struct ) {
+				foreach ( $struct as $type => $structure ) {
+					$struct[ $type ]['required'] = false;
+				}
+
+				return $struct;
+			}
+		);
+		$this->get_sync();
+		$media    = $this->get_media();
+		$delivery = \Cloudinary\get_plugin_instance()->get_component( 'delivery' );
+		$media->add_live_url_filters();
+		// Match an admin request: this frontend-only filter is registered because tests don't run in the admin.
+		remove_filter( 'wp_get_attachment_url', array( $delivery, 'ensure_relation' ) );
+
+		$attachment_id = $this->create_attachment( 'sample.pdf', self::PDF );
+		$media->update_post_meta( $attachment_id, Sync::META_KEYS['public_id'], 'sample' );
+		$this->assertNotEmpty( $media->cloudinary_id( $attachment_id ) );
+		$this->assertStringContainsString( 'res.cloudinary.com', wp_get_attachment_url( $attachment_id ), 'The attachment URL should now be the Cloudinary one.' );
+
+		$delivery->create_delivery( $attachment_id );
+
+		$sized_url = Relationship::get_relationship( $attachment_id )->sized_url;
+		$this->assertStringNotContainsString( 'cloudinary.com', $sized_url );
+		$this->assertSame( Utils::get_path_from_url( $media->local_url( $attachment_id ), true ), $sized_url );
 	}
 
 	/**

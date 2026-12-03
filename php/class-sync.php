@@ -165,6 +165,8 @@ class Sync implements Setup, Assets {
 	 * genuine loops flagged later, stay visible.
 	 *
 	 * @param string $old_version The version upgrading from.
+	 *
+	 * @uses action:cloudinary_version_upgrade
 	 */
 	public function clear_delivery_loop_errors( $old_version ) {
 		if ( version_compare( $old_version, '3.3.9', '<' ) || version_compare( $old_version, '3.3.10', '>=' ) ) {
