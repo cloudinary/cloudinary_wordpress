@@ -182,7 +182,7 @@ class Lazy_Load extends Delivery_Feature {
 		 * Filter if an image is in the initial viewport. Images in the initial viewport are not lazy loaded.
 		 *
 		 * @hook   cloudinary_lazy_load_in_initial_viewport
-		 * @since  3.3.10
+		 * @since  3.4.0
 		 *
 		 * @param bool  $in_viewport True if the image is likely to show above the fold.
 		 * @param array $tag_element The tag element.

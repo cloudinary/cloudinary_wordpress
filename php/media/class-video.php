@@ -195,7 +195,7 @@ class Video {
 	/**
 	 * Fallback for render_block_data filter.
 	 *
-	 * @deprecated 3.3.10 The render_block_data filter is always available on the supported WordPress versions.
+	 * @deprecated 3.4.0 The render_block_data filter is always available on the supported WordPress versions.
 	 *
 	 * @param string $block_content The block content about to be appended.
 	 * @param array  $block         The full block, including name and attributes.
@@ -203,7 +203,7 @@ class Video {
 	 * @return string
 	 */
 	public function filter_video_block_render_block( $block_content, array $block ) {
-		_deprecated_function( __METHOD__, '3.3.10', __CLASS__ . '::filter_video_block_pre_render()' );
+		_deprecated_function( __METHOD__, '3.4.0', __CLASS__ . '::filter_video_block_pre_render()' );
 
 		if ( 'core/video' === $block['blockName'] ) {
 			remove_filter( 'render_block', array( $this, 'filter_video_block_render_block' ), 10 );
