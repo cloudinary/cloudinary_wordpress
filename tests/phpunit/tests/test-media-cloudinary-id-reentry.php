@@ -152,7 +152,8 @@ class Test_Media_Cloudinary_Id_Reentry extends WP_UnitTestCase {
 	}
 
 	/**
-	 * Within its own sync preparation, the attachment URL must be the local one.
+	 * Within its own sync preparation, the attachment URL must be the local one, even for an attachment that already
+	 * has a public ID, which the admin's attachment URL filter would turn into a Cloudinary URL.
 	 *
 	 * @return void
 	 */
@@ -160,8 +161,12 @@ class Test_Media_Cloudinary_Id_Reentry extends WP_UnitTestCase {
 		$this->get_sync();
 		$media = $this->get_media();
 		$media->add_live_url_filters();
+		// Match an admin request: this frontend-only filter is registered because tests don't run in the admin.
+		remove_filter( 'wp_get_attachment_url', array( \Cloudinary\get_plugin_instance()->get_component( 'delivery' ), 'ensure_relation' ) );
 
 		$attachment_id = $this->create_attachment( 'sample.pdf', self::PDF );
+		$media->update_post_meta( $attachment_id, Sync::META_KEYS['public_id'], 'sample' );
+		$local_url = wp_get_upload_dir()['baseurl'] . '/' . get_post_meta( $attachment_id, '_wp_attached_file', true );
 
 		$nested_urls = array();
 		add_filter(
@@ -179,12 +184,9 @@ class Test_Media_Cloudinary_Id_Reentry extends WP_UnitTestCase {
 
 		$media->cloudinary_id( $attachment_id );
 
-		// Only read the local URL now: getting it runs other wp_get_attachment_url filters, which would prepare the
-		// "delivery" sync type before cloudinary_id() does.
-		$local_url = $media->local_url( $attachment_id );
-
 		$this->assertNotEmpty( $nested_urls, 'create_delivery() should have asked for the attachment URL.' );
 		foreach ( $nested_urls as $url ) {
+			$this->assertStringNotContainsString( 'res.cloudinary.com', $url );
 			$this->assertSame( $local_url, $url );
 		}
 	}
@@ -337,12 +339,12 @@ class Test_Media_Cloudinary_Id_Reentry extends WP_UnitTestCase {
 	}
 
 	/**
-	 * Upgrading from 3.3.9 clears the "delivery" sync loop error, in English and in the current language, so the
-	 * affected attachments are synced again. Every other sync error is kept.
+	 * The first upgrade to a version with the fix clears the "delivery" sync loop error, in English and in the current
+	 * language, when the site ran 3.3.9 or a later release without the fix. Every other sync error is kept.
 	 *
 	 * @return void
 	 */
-	public function test_upgrade_from_3_3_9_clears_only_the_delivery_loop_error() {
+	public function test_upgrade_from_3_3_9_or_later_clears_only_the_delivery_loop_error() {
 		$sync    = $this->get_sync();
 		$english = 'Sync loop detected: the "delivery" sync state could not be saved.';
 
@@ -361,36 +363,67 @@ class Test_Media_Cloudinary_Id_Reentry extends WP_UnitTestCase {
 		);
 		$this->assertNotSame( $english, Sync::get_loop_error_message( 'delivery' ) );
 
-		$english_loop    = $this->create_errored_attachment( $english );
-		$translated_loop = $this->create_errored_attachment( Sync::get_loop_error_message( 'delivery' ) );
-		$other_loop      = $this->create_errored_attachment( Sync::get_loop_error_message( 'file' ) );
-		$other_error     = $this->create_errored_attachment( 'Invalid file type' );
+		// 3.3.9 introduced the loop. Releases after it without the fix have it too.
+		foreach ( array( '3.3.9', '3.3.10', '3.4.0' ) as $old_version ) {
+			delete_option( Sync::META_KEYS['loop_errors_cleared'] );
+			$english_loop    = $this->create_errored_attachment( $english );
+			$translated_loop = $this->create_errored_attachment( Sync::get_loop_error_message( 'delivery' ) );
+			$other_loop      = $this->create_errored_attachment( Sync::get_loop_error_message( 'file' ) );
+			$other_error     = $this->create_errored_attachment( 'Invalid file type' );
 
-		$sync->clear_delivery_loop_errors( '3.3.9' );
+			$sync->clear_delivery_loop_errors( $old_version );
 
-		$this->assertEmpty( get_post_meta( $english_loop, Sync::META_KEYS['sync_error'], true ) );
-		$this->assertEmpty( get_post_meta( $translated_loop, Sync::META_KEYS['sync_error'], true ) );
-		$this->assertSame( Sync::get_loop_error_message( 'file' ), get_post_meta( $other_loop, Sync::META_KEYS['sync_error'], true ) );
-		$this->assertSame( 'Invalid file type', get_post_meta( $other_error, Sync::META_KEYS['sync_error'], true ) );
+			$this->assertEmpty( get_post_meta( $english_loop, Sync::META_KEYS['sync_error'], true ), "Upgrading from $old_version must clear the English error." );
+			$this->assertEmpty( get_post_meta( $translated_loop, Sync::META_KEYS['sync_error'], true ), "Upgrading from $old_version must clear the translated error." );
+			$this->assertSame( Sync::get_loop_error_message( 'file' ), get_post_meta( $other_loop, Sync::META_KEYS['sync_error'], true ) );
+			$this->assertSame( 'Invalid file type', get_post_meta( $other_error, Sync::META_KEYS['sync_error'], true ) );
+		}
 	}
 
 	/**
-	 * Only 3.3.9 flagged these errors by mistake. After an upgrade from any other version, a "delivery" sync loop error
-	 * is a genuine one, and must stay visible.
+	 * Versions before 3.3.9 didn't have the loop, so after an upgrade from one of them, or a new install, a "delivery"
+	 * sync loop error is a genuine one, and must stay visible.
 	 *
 	 * @return void
 	 */
-	public function test_upgrade_from_other_versions_keeps_the_delivery_loop_error() {
+	public function test_upgrade_from_before_3_3_9_keeps_the_delivery_loop_error() {
 		$sync          = $this->get_sync();
 		$attachment_id = $this->create_errored_attachment( Sync::get_loop_error_message( 'delivery' ) );
 
-		foreach ( array( '3.3.8', '3.3.10', '3.4.0' ) as $old_version ) {
+		// 2.0.1 is what the upgrade reports on a new install.
+		foreach ( array( '3.3.8', '2.0.1' ) as $old_version ) {
+			delete_option( Sync::META_KEYS['loop_errors_cleared'] );
+
 			$sync->clear_delivery_loop_errors( $old_version );
 
 			$this->assertSame(
 				Sync::get_loop_error_message( 'delivery' ),
 				get_post_meta( $attachment_id, Sync::META_KEYS['sync_error'], true ),
 				"Upgrading from $old_version must keep the error."
+			);
+		}
+	}
+
+	/**
+	 * The cleanup runs only on the first upgrade to a version with the fix. Loops flagged after that are genuine, and
+	 * later upgrades must keep them visible, including on sites that installed a version with the fix.
+	 *
+	 * @return void
+	 */
+	public function test_the_cleanup_runs_only_once() {
+		$sync = $this->get_sync();
+
+		foreach ( array( '3.3.9', '2.0.1' ) as $first_old_version ) {
+			delete_option( Sync::META_KEYS['loop_errors_cleared'] );
+			$sync->clear_delivery_loop_errors( $first_old_version );
+
+			$attachment_id = $this->create_errored_attachment( Sync::get_loop_error_message( 'delivery' ) );
+			$sync->clear_delivery_loop_errors( '3.4.1' );
+
+			$this->assertSame(
+				Sync::get_loop_error_message( 'delivery' ),
+				get_post_meta( $attachment_id, Sync::META_KEYS['sync_error'], true ),
+				"After a first upgrade from $first_old_version, a later upgrade must keep the error."
 			);
 		}
 	}

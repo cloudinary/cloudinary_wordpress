@@ -113,6 +113,7 @@ class Sync implements Setup, Assets {
 		'version'             => '_cloudinary_version',
 		'raw_url'             => '_cloudinary_url',
 		'db_version'          => '_cloudinary_db_version',
+		'loop_errors_cleared' => '_cloudinary_delivery_loop_errors_cleared',
 		'debug'               => '_cloudinary_debug',
 	);
 
@@ -159,33 +160,34 @@ class Sync implements Setup, Assets {
 	/**
 	 * Clear the sync loop errors that 3.3.9 flagged on the "delivery" sync type, so those attachments are retried.
 	 *
-	 * In 3.3.9, files without dimensions (PDF, audio, documents) got this error on upload, from a loop between
+	 * From 3.3.9, files without dimensions (PDF, SVG, documents, audio) got this error on upload, from a loop between
 	 * preparing their sync and getting their URL. Now that the loop is fixed, they can sync without anyone clearing the
-	 * error by hand. Only this exact error is cleared, and only when upgrading from 3.3.9: other sync errors, and
-	 * genuine loops flagged later, stay visible.
+	 * error by hand. Only this exact error is cleared.
+	 *
+	 * Runs once, on the first upgrade to a version with the fix. The version upgraded from is then the last one without
+	 * it, so the errors are cleared when it is 3.3.9 or later, whatever release that is. Loops flagged after the fix,
+	 * which are genuine, stay visible.
 	 *
 	 * @param string $old_version The version upgrading from.
 	 *
 	 * @uses action:cloudinary_version_upgrade
 	 */
 	public function clear_delivery_loop_errors( $old_version ) {
-		if ( version_compare( $old_version, '3.3.9', '<' ) || version_compare( $old_version, '3.3.10', '>=' ) ) {
+		if ( get_option( self::META_KEYS['loop_errors_cleared'] ) ) {
+			return;
+		}
+		update_option( self::META_KEYS['loop_errors_cleared'], true, false );
+
+		if ( version_compare( $old_version, '3.3.9', '<' ) ) {
 			return;
 		}
 
-		// The message is saved in the language of the request that flagged it, e.g. the uploading user's language, so
-		// clear it in every installed language, as well as in English.
+		// The plugin ships no translations, so the message is in English. Clear the current locale's too, in case a
+		// site translates it.
 		$messages = array(
 			'Sync loop detected: the "delivery" sync state could not be saved.',
 			self::get_loop_error_message( 'delivery' ),
 		);
-		foreach ( get_available_languages() as $locale ) {
-			if ( switch_to_locale( $locale ) ) {
-				$messages[] = self::get_loop_error_message( 'delivery' );
-				restore_previous_locale();
-			}
-		}
-
 		foreach ( array_unique( $messages ) as $message ) {
 			delete_metadata( 'post', 0, self::META_KEYS['sync_error'], $message, true );
 		}
