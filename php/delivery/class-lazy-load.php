@@ -36,6 +36,27 @@ class Lazy_Load extends Delivery_Feature {
 	protected $enable_slug = 'use_lazy_load';
 
 	/**
+	 * The initial viewport results, keyed by the original tag.
+	 *
+	 * @var array<string, bool>
+	 */
+	protected $viewport_checked = array();
+
+	/**
+	 * The number of images without a loading hint that were checked for the initial viewport.
+	 *
+	 * @var int
+	 */
+	protected $viewport_count = 0;
+
+	/**
+	 * The original tags whose result depends on their position on the page, as keys.
+	 *
+	 * @var array<string, bool>
+	 */
+	protected $position_dependent = array();
+
+	/**
 	 * Lazy_Load constructor.
 	 *
 	 * @param \Cloudinary\Plugin $plugin The main instance of the plugin.
@@ -116,7 +137,123 @@ class Lazy_Load extends Delivery_Feature {
 			$bypass = true;
 		}
 
+		// Do not lazy load the images that are likely to show above the fold. This runs last, so the
+		// images bypassed above do not count towards the threshold.
+		if ( ! $bypass && $this->is_in_initial_viewport( $tag_element ) ) {
+			$bypass = true;
+		}
+
 		return $bypass;
+	}
+
+	/**
+	 * Check if an image tag is likely to show in the initial viewport.
+	 *
+	 * This follows the markup WordPress core outputs, as it sees the page in parts (content, header
+	 * template part, featured image, ...) and the plugin only sees the final HTML:
+	 *
+	 * - fetchpriority="high" is the LCP candidate: eager.
+	 * - loading="lazy" or fetchpriority="low" is below the fold: lazy.
+	 * - An image core processed with no loading attribute is eager, without counting. Core adds
+	 *   decoding="async" to every image it processes, and only decides the loading of images with a
+	 *   width and height, so such an image without a loading attribute is one core left eager.
+	 * - Any other image, which core never processed, counts towards wp_omit_loading_attr_threshold in
+	 *   document order. This also applies to every image when native lazy loading is disabled with the
+	 *   wp_lazy_loading_enabled filter, as a missing loading attribute then means nothing.
+	 *
+	 * Only the counted images depend on their position on the page. See get_position_dependent_tags().
+	 *
+	 * @param array $tag_element The tag element.
+	 *
+	 * @return bool
+	 */
+	public function is_in_initial_viewport( $tag_element ) {
+		if ( empty( $tag_element['tag'] ) || 'img' !== $tag_element['tag'] ) {
+			return false;
+		}
+
+		$checked  = &$this->viewport_checked;
+		$original = isset( $tag_element['original'] ) ? $tag_element['original'] : '';
+		if ( '' !== $original && isset( $checked[ $original ] ) ) {
+			return $checked[ $original ];
+		}
+
+		if ( Utils::is_admin() || Utils::is_frontend_ajax() ) {
+			return false;
+		}
+
+		$atts          = isset( $tag_element['atts'] ) ? $tag_element['atts'] : array();
+		$loading       = isset( $atts['loading'] ) ? strtolower( (string) $atts['loading'] ) : '';
+		$fetchpriority = isset( $atts['fetchpriority'] ) ? strtolower( (string) $atts['fetchpriority'] ) : '';
+
+		$counted = false;
+		if ( 'high' === $fetchpriority ) {
+			$in_viewport = true;
+		} elseif ( 'lazy' === $loading || 'low' === $fetchpriority ) {
+			$in_viewport = false;
+		} elseif ( $this->is_left_eager_by_core( $original ) ) {
+			$in_viewport = true;
+		} else {
+			$in_viewport = $this->viewport_count < wp_omit_loading_attr_threshold();
+			++$this->viewport_count;
+			$counted = true;
+		}
+		$computed = $in_viewport;
+
+		/**
+		 * Filter if an image is in the initial viewport. Images in the initial viewport are not lazy loaded.
+		 *
+		 * A tag whose result this filter changes is not saved in the replacement cache, so the filter
+		 * runs again on every page that shows it.
+		 *
+		 * @hook   cloudinary_lazy_load_in_initial_viewport
+		 * @since  3.4.0
+		 *
+		 * @param bool  $in_viewport True if the image is likely to show above the fold.
+		 * @param array $tag_element The tag element.
+		 *
+		 * @return bool
+		 */
+		$in_viewport = (bool) apply_filters( 'cloudinary_lazy_load_in_initial_viewport', $in_viewport, $tag_element );
+
+		if ( '' !== $original ) {
+			$checked[ $original ] = $in_viewport;
+			if ( $counted || $computed !== $in_viewport ) {
+				$this->position_dependent[ $original ] = true;
+			}
+		}
+
+		return $in_viewport;
+	}
+
+	/**
+	 * Get the original tags whose lazy loading depends on where they are on the page.
+	 *
+	 * These are the tags counted towards the threshold, and the tags whose result was changed by the
+	 * cloudinary_lazy_load_in_initial_viewport filter. They must not be cached with the replacement,
+	 * as the same tag can be above the fold on one page and below it on another.
+	 *
+	 * @return string[]
+	 */
+	public function get_position_dependent_tags() {
+		return array_keys( $this->position_dependent );
+	}
+
+	/**
+	 * Check if WordPress core processed an image tag and left it without a loading attribute.
+	 *
+	 * @param string $original The original image tag.
+	 *
+	 * @return bool
+	 */
+	protected function is_left_eager_by_core( $original ) {
+		if ( '' === $original || ! wp_lazy_loading_enabled( 'img', 'the_content' ) ) {
+			return false;
+		}
+
+		$atts = Utils::parse_html_tag( $original )['atts'];
+
+		return isset( $atts['decoding'], $atts['width'], $atts['height'] ) && ! isset( $atts['loading'] );
 	}
 
 	/**

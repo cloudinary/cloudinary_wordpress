@@ -667,7 +667,7 @@ class Gallery extends Settings_Component {
 
 		// Can if front end and have the block.
 		if (
-			function_exists( 'has_block' ) && has_block( 'cloudinary/gallery' )
+			has_block( 'cloudinary/gallery' )
 			&&
 			! is_admin()
 		) {

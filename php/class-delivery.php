@@ -13,6 +13,7 @@ use Cloudinary\Media\Filter;
 use Cloudinary\Media\Global_Transformations;
 use Cloudinary\UI\Component\HTML;
 use Cloudinary\Delivery\Bypass;
+use Cloudinary\Delivery\Lazy_Load;
 use Cloudinary\Relate\Relationship;
 
 /**
@@ -134,6 +135,19 @@ class Delivery implements Setup {
 
 		$this->plugin = $plugin;
 		add_action( 'cloudinary_connected', array( $this, 'init' ) );
+		add_action( 'cloudinary_version_upgrade', array( $this, 'clear_replacement_cache' ) );
+	}
+
+	/**
+	 * Clear the replacement cache after a plugin update.
+	 *
+	 * The cached tags skip rebuild_tag(), so without this, a page keeps the markup of the old
+	 * version until the post is saved or the delivery settings change.
+	 *
+	 * @hook cloudinary_version_upgrade
+	 */
+	public function clear_replacement_cache() {
+		$this->do_clear_cache( false );
 	}
 
 	/**
@@ -896,7 +910,7 @@ class Delivery implements Setup {
 				$tag_element['atts']['class'][] = 'cld-overwrite';
 			}
 
-			$new_tag = HTML::build_tag( $tag_element['tag'], $tag_element['atts'] );
+			$new_tag = HTML::build_tag( $tag_element['tag'], Utils::escape_original_attributes( $tag_element['atts'], $tag_element['original'] ) );
 			$html    = str_replace( $tag_element['original'], $new_tag, $html );
 		}
 
@@ -1203,12 +1217,29 @@ class Delivery implements Setup {
 
 		// Update the post meta cache.
 		if ( is_singular() ) {
-			$has_cache          = array();
-			$has_cache[ $type ] = $replacements;
-			update_post_meta( get_the_ID(), self::META_CACHE_KEY, $has_cache );
+			$this->update_context_cache( $type, $replacements );
 		}
 
 		return $replacements;
+	}
+
+	/**
+	 * Save the replacements to the post meta cache of the current post.
+	 *
+	 * @param string $type         The cache type (http, https or amp).
+	 * @param array  $replacements The replacements, keyed by the original tag or URL.
+	 */
+	protected function update_context_cache( $type, $replacements ) {
+		// Lazy loading of these tags depends on their position on this page, so they are rebuilt on every page.
+		$lazy_load = $this->plugin->get_component( 'lazy_load' );
+		if ( $lazy_load instanceof Lazy_Load ) {
+			$replacements = array_diff_key( $replacements, array_flip( $lazy_load->get_position_dependent_tags() ) );
+		}
+
+		$has_cache          = array();
+		$has_cache[ $type ] = $replacements;
+		// update_post_meta() unslashes the value, which would drop the backslashes in the tags.
+		update_post_meta( get_the_ID(), self::META_CACHE_KEY, wp_slash( $has_cache ) );
 	}
 
 	/**
@@ -1456,8 +1487,8 @@ class Delivery implements Setup {
 				$meta['overwrite_transformations'] = $tag_element['overwrite_transformations'];
 				$meta['cloudinary_id']             = $relationship->public_id;
 				$meta['transformations']           = $tag_element['transformations'];
-				// Add new srcset.
-				$element = wp_image_add_srcset_and_sizes( $tag_element['original'], $meta, $tag_element['id'] );
+				// Add new srcset. Remove the old one first, as core appends a srcset and does not replace it.
+				$element = wp_image_add_srcset_and_sizes( Utils::remove_tag_attribute( $tag_element['original'], 'srcset' ), $meta, $tag_element['id'] );
 
 				$atts = Utils::get_tag_attributes( $element );
 				if ( ! empty( $atts['srcset'] ) ) {
@@ -1482,7 +1513,12 @@ class Delivery implements Setup {
 		$tag_element = apply_filters( "cloudinary_pre_{$tag_element['type']}_tag", $tag_element );
 
 		// Setup new tag.
-		$replace = HTML::build_tag( $tag_element['tag'], $tag_element['atts'] );
+		$replace = HTML::build_tag( $tag_element['tag'], Utils::escape_original_attributes( $tag_element['atts'], $tag_element['original'] ) );
+
+		// The tag is rebuilt after core adds sizes="auto" to lazy loaded images (WP 6.7+), so add it back.
+		if ( 'img' === $tag_element['tag'] && function_exists( 'wp_img_tag_add_auto_sizes' ) ) {
+			$replace = wp_img_tag_add_auto_sizes( $replace );
+		}
 
 		// If the original tag used single quotes, we need to use them in the new tag.
 		$single_quotes = (bool) preg_match( '/=\s*\'/', $tag_element['original'] );
@@ -1562,12 +1598,13 @@ class Delivery implements Setup {
 			'height'                    => 0,
 			'base_url'                  => '',
 		);
-		// Cleanup element.
-		$element = trim( $element, '</>' );
-
 		// Break element up.
-		$attributes         = shortcode_parse_atts( $element );
-		$tag_element['tag'] = array_shift( $attributes );
+		$parsed             = Utils::parse_html_tag( $element );
+		$attributes         = $parsed['atts'];
+		$tag_element['tag'] = $parsed['tag'];
+		if ( '' === $tag_element['tag'] ) {
+			return null;
+		}
 
 		// Skip audio source tags.
 		if ( ! empty( $attributes['type'] ) && 0 === strpos( $attributes['type'], 'audio/' ) && 'source' === $tag_element['tag'] ) {
