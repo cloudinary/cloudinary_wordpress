@@ -1788,14 +1788,17 @@ class Media extends Settings_Component implements Setup {
 		}
 
 		if ( ! $this->sync->is_synced( $attachment_id ) && ! defined( 'REST_REQUEST' ) ) {
+			// Preparing the sync can ask for this attachment's URL, e.g. the "delivery" sync type for a file without
+			// dimensions (PDF, audio, documents), and the attachment URL filter calls back into this method.
+			// Answer that nested call with the local URL instead of preparing the sync again, which would loop.
+			// The real ID replaces this placeholder below.
+			$cloudinary_ids[ $attachment_id ] = false;
+
 			$sync_type = $this->sync->maybe_prepare_sync( $attachment_id );
 			// Check sync type allows for continued rendering. i.e meta update, breakpoints etc, will still allow the URL to work,
 			// Where is type "file" will not since it's still being uploaded.
 			if ( $this->sync->is_required( $sync_type, $attachment_id ) ) {
-				// Cache ID to prevent multiple lookups.
-				$cloudinary_ids[ $attachment_id ] = false;
-
-				return false; // Return and render local URLs.
+				return false; // Return and render local URLs. The placeholder above stays cached, to prevent multiple lookups.
 			}
 		}
 
