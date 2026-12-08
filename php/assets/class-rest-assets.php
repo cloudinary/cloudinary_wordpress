@@ -332,8 +332,14 @@ class Rest_Assets {
 	 * @return WP_REST_Response
 	 */
 	public function rest_get_caches( $request ) {
-		$url          = $request->get_param( 'ID' );
-		$parent       = $this->assets->get_asset_parent( $url );
+		$url    = $request->get_param( 'ID' );
+		$parent = $this->assets->get_asset_parent( $url );
+		if ( ! $parent instanceof \WP_Post ) {
+			// The admin UI has no error handling for this request, so an
+			// empty result is safer than a WP_Error for an unknown path.
+			return rest_ensure_response( $this->get_empty_result() );
+		}
+
 		$search       = $request->get_param( 'search' );
 		$page         = $request->get_param( 'page' );
 		$current_page = $page ? $page : 1;
@@ -428,6 +434,9 @@ class Rest_Assets {
 	public function get_assets( $id, $search = null, $page = 1 ) {
 		global $wpdb;
 		$cache_point = get_post( $id );
+		if ( is_null( $cache_point ) ) {
+			return $this->get_empty_result();
+		}
 
 		$wpdb->cld_table = Utils::get_relationship_table();
 		$cache           = wp_cache_get( $id, 'cld_query' );
@@ -462,16 +471,6 @@ class Rest_Assets {
 			wp_cache_set( $id, $cache, 'cld_query' );
 		}
 
-		$default = array(
-			'items'        => array(),
-			'total'        => $cache['total'],
-			'total_pages'  => 1,
-			'current_page' => 1,
-			'nav_text'     => __( 'No items cached.', 'cloudinary' ),
-		);
-		if ( is_null( $cache_point ) ) {
-			return $default;
-		}
 		$items = array();
 		foreach ( $cache['items'] as $item ) {
 			$items[] = $this->assets->build_item( $item );
@@ -500,5 +499,20 @@ class Rest_Assets {
 		}
 
 		return $return;
+	}
+
+	/**
+	 * Get the result for a cache point that has no items to list.
+	 *
+	 * @return array
+	 */
+	protected function get_empty_result() {
+		return array(
+			'items'        => array(),
+			'total'        => 0,
+			'total_pages'  => 1,
+			'current_page' => 1,
+			'nav_text'     => __( 'No items cached.', 'cloudinary' ),
+		);
 	}
 }
