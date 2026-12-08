@@ -439,6 +439,10 @@ class Utils {
 			update_option( Sync::META_KEYS['db_version'], get_plugin_instance()->version );
 		} else {
 			self::upgrade_install();
+			// The upgrade steps only record the version they upgrade to, and
+			// none runs for most releases. Record the installed version, so
+			// the next activation compares against it.
+			update_option( Sync::META_KEYS['db_version'], get_plugin_instance()->version );
 		}
 	}
 
