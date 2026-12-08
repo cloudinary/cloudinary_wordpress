@@ -53,22 +53,27 @@ $cloudinary = get_plugin_instance();
 		><i class="dashicons dashicons-arrow-down-alt2"></i></button>
 	</div>
 	<div id="cld-collapse-taxonomy-transformations" class="cloudinary-collapsible__content" hidden>
-		<div class="cld-more-details">
-			<?php
-			printf(
-				// translators: %1$s is the taxonomy label, %2$s is the image settings link, %4$s is the video settings link. The %3$s is the closing tags for the links.
-				esc_html__( 'Add these %1$s-specific transformations to the global Cloudinary transformations in the plugin\'s %2$simage%3$s and %4$svideo%3$s settings.', 'cloudinary' ),
-				esc_html( $tax_labels->singular_name ),
-				'<a href="' . esc_url( admin_url( 'admin.php?page=cloudinary_image_settings#text-image-settings.image-freeform' ) ) . '">',
-				'</a>',
-				'<a href="' . esc_url( admin_url( 'admin.php?page=cloudinary_video_settings#text-video-settings.video-freeform' ) ) . '">'
-			)
-			?>
-		</div>
-		<?php foreach ( $this->taxonomy_fields as $context => $set ) : ?>
-			<?php foreach ( $set as $setting ) : ?>
-				<?php $setting->get_component()->render( true ); ?>
+		<?php if ( ! empty( $lock ) ) : ?>
+			<?php // The fields are not shown, so nothing is submitted. ?>
+			<p class="description cloudinary-term-transformations-locked"><?php echo $this->get_lock_notice( $lock ); // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped ?></p>
+		<?php else : ?>
+			<div class="cld-more-details">
+				<?php
+				printf(
+					// translators: %1$s is the taxonomy label, %2$s is the image settings link, %4$s is the video settings link. The %3$s is the closing tags for the links.
+					esc_html__( 'Add these %1$s-specific transformations to the global Cloudinary transformations in the plugin\'s %2$simage%3$s and %4$svideo%3$s settings.', 'cloudinary' ),
+					esc_html( $tax_labels->singular_name ),
+					'<a href="' . esc_url( admin_url( 'admin.php?page=cloudinary_image_settings#text-image-settings.image-freeform' ) ) . '">',
+					'</a>',
+					'<a href="' . esc_url( admin_url( 'admin.php?page=cloudinary_video_settings#text-video-settings.video-freeform' ) ) . '">'
+				)
+				?>
+			</div>
+			<?php foreach ( $this->taxonomy_fields as $context => $set ) : ?>
+				<?php foreach ( $set as $setting ) : ?>
+					<?php $setting->get_component()->render( true ); ?>
+				<?php endforeach; ?>
 			<?php endforeach; ?>
-		<?php endforeach; ?>
+		<?php endif; ?>
 	</div>
 </div>

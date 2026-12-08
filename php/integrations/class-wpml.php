@@ -44,6 +44,13 @@ class WPML extends Integrations {
 	const INTERVAL = 60;
 
 	/**
+	 * The WPML translation mode of a custom field that is copied from the original (WPML_COPY_CUSTOM_FIELD).
+	 *
+	 * @var int
+	 */
+	const COPY_CUSTOM_FIELD = 1;
+
+	/**
 	 * Check if the integration can be enabled.
 	 *
 	 * @return bool
@@ -73,6 +80,7 @@ class WPML extends Integrations {
 		add_action( 'updated_post_meta', array( $this, 'sync_post_meta' ), 10, 3 );
 		add_action( 'deleted_post_meta', array( $this, 'sync_post_meta' ), 10, 3 );
 		add_filter( 'wpml_admin_language_switcher_items', array( $this, 'language_switcher_items' ) );
+		add_filter( 'cloudinary_transformations_lock', array( $this, 'transformations_lock' ), 10, 5 );
 	}
 
 	/**
@@ -339,6 +347,230 @@ class WPML extends Integrations {
 		} finally {
 			$syncing = false;
 		}
+	}
+
+	/**
+	 * Lock the Cloudinary transformations of a translation that WPML copies from its original.
+	 *
+	 * WPML overwrites the copied fields of a translation with the values of its original, so
+	 * changes on a translation would be lost.
+	 *
+	 * @param array|null $lock        The lock, null when the transformations are editable.
+	 * @param string     $object_type The object type, 'post' or 'term'.
+	 * @param int        $object_id   The post ID or the term ID. 0 when the term isn't created yet.
+	 * @param string     $subtype     The post type or the taxonomy.
+	 * @param string[]   $meta_keys   The meta keys of the transformations.
+	 *
+	 * @return array|null
+	 */
+	public function transformations_lock( $lock, $object_type, $object_id, $subtype, $meta_keys ) {
+		if ( is_array( $lock ) || empty( $subtype ) ) {
+			return $lock;
+		}
+
+		$source = $this->get_translation_source( $object_type, (int) $object_id, $subtype );
+		if ( ! $source ) {
+			return $lock;
+		}
+
+		/**
+		 * Filter whether the Cloudinary transformations of a WPML translation are locked.
+		 *
+		 * They are locked when WPML copies one of their fields from the original ("Copy" in WPML >
+		 * Settings > Custom Fields Translation). Changing the fields to "Copy once", "Translate"
+		 * or "Don't translate" in WPML unlocks them, e.g. for per-language category transformations.
+		 *
+		 * Warning: WPML still overwrites the copied fields of a translation with the values of its
+		 * original, so unlocking them with this filter while WPML copies them loses the changes
+		 * made on the translation.
+		 *
+		 * @hook    cloudinary_wpml_lock_transformations
+		 * @since   3.4.0
+		 * @default true when WPML copies one of the fields.
+		 *
+		 * @param bool     $locked      Whether the transformations are locked.
+		 * @param string   $object_type The object type, 'post' or 'term'.
+		 * @param int      $object_id   The post ID or the term ID. 0 when the term isn't created yet.
+		 * @param string[] $meta_keys   The meta keys of the transformations.
+		 *
+		 * @return bool
+		 */
+		$locked = apply_filters( 'cloudinary_wpml_lock_transformations', $this->has_copied_field( $object_type, (array) $meta_keys ), $object_type, (int) $object_id, (array) $meta_keys );
+
+		if ( ! $locked ) {
+			return $lock;
+		}
+
+		if ( 'term' === $object_type ) {
+			$url = get_edit_term_link( $source['id'], $subtype );
+		} else {
+			$url = get_edit_post_link( $source['id'], 'raw' );
+		}
+
+		$language = '';
+		if ( ! empty( $source['language'] ) ) {
+			$language = apply_filters( 'wpml_translated_language_name', null, $source['language'] );
+			$language = is_string( $language ) && '' !== $language ? $language : $source['language'];
+		}
+
+		return array(
+			'url'      => $url ? $url : '',
+			'language' => $language,
+		);
+	}
+
+	/**
+	 * Get the original of a translated post or term.
+	 *
+	 * @param string $object_type The object type, 'post' or 'term'.
+	 * @param int    $object_id   The post ID or the term ID. 0 when the term isn't created yet.
+	 * @param string $subtype     The post type or the taxonomy.
+	 *
+	 * @return array{id: int, language: string}|null The ID and the language of the original, or null when it isn't a translation.
+	 */
+	public function get_translation_source( $object_type, $object_id, $subtype ) {
+		$is_term      = 'term' === $object_type;
+		$element_type = ( $is_term ? 'tax_' : 'post_' ) . $subtype;
+		$element_id   = $object_id;
+
+		if ( $is_term && $object_id ) {
+			// WPML identifies terms by their term taxonomy ID.
+			$term       = \WP_Term::get_instance( $object_id, $subtype );
+			$element_id = $term instanceof \WP_Term ? (int) $term->term_taxonomy_id : 0;
+		}
+
+		$original = null;
+		if ( $element_id ) {
+			$original_id = (int) apply_filters( 'wpml_original_element_id', null, $element_id, $element_type );
+			if ( $original_id === $element_id ) {
+				return null;
+			}
+			if ( $original_id ) {
+				$original = (object) array(
+					'element_id'    => $original_id,
+					'language_code' => apply_filters(
+						'wpml_element_language_code',
+						null,
+						array(
+							'element_id'   => $original_id,
+							'element_type' => $subtype,
+						)
+					),
+				);
+			}
+		}
+
+		// A new translation doesn't have its WPML language details yet.
+		if ( ! $original ) {
+			$original = $this->get_requested_source( $element_type, $is_term );
+		}
+
+		// The request can also point to the element itself, e.g. the edit form of an original term.
+		if ( ! $original || empty( $original->element_id ) || (int) $original->element_id === $element_id ) {
+			return null;
+		}
+
+		$id = (int) $original->element_id;
+		if ( $is_term ) {
+			$term = get_term_by( 'term_taxonomy_id', $id, $subtype );
+			if ( ! $term instanceof \WP_Term ) {
+				return null;
+			}
+			$id = (int) $term->term_id;
+		}
+
+		return array(
+			'id'       => $id,
+			'language' => is_string( $original->language_code ) ? $original->language_code : '',
+		);
+	}
+
+	/**
+	 * Get the original of a new translation from the request.
+	 *
+	 * WPML opens new translations with the trid and source_lang query args (post-new.php and
+	 * edit-tags.php), and the add term form posts icl_trid and icl_translation_of.
+	 *
+	 * @param string $element_type The WPML element type.
+	 * @param bool   $is_term      Whether the element is a term.
+	 *
+	 * @return object|null The WPML translation record of the original, with element_id and language_code.
+	 */
+	protected function get_requested_source( $element_type, $is_term ) {
+		// phpcs:disable WordPress.Security.NonceVerification -- Read only, to find the original of the translation.
+		$trid        = isset( $_GET['trid'] ) ? absint( wp_unslash( $_GET['trid'] ) ) : 0;
+		$source_lang = isset( $_GET['source_lang'] ) ? sanitize_key( wp_unslash( $_GET['source_lang'] ) ) : '';
+
+		if ( $trid && $source_lang ) {
+			return $this->get_trid_original( $trid, $element_type, $source_lang );
+		}
+
+		if ( ! $is_term ) {
+			return null;
+		}
+
+		$translation_of = isset( $_POST['icl_translation_of'] ) ? absint( wp_unslash( $_POST['icl_translation_of'] ) ) : 0;
+		$trid           = isset( $_POST['icl_trid'] ) ? absint( wp_unslash( $_POST['icl_trid'] ) ) : 0;
+		// phpcs:enable WordPress.Security.NonceVerification
+
+		if ( $translation_of ) {
+			$trid = (int) apply_filters( 'wpml_element_trid', null, $translation_of, $element_type );
+		}
+
+		return $trid ? $this->get_trid_original( $trid, $element_type ) : null;
+	}
+
+	/**
+	 * Get the original of a WPML translation group.
+	 *
+	 * @param int    $trid         The translation group ID.
+	 * @param string $element_type The WPML element type.
+	 * @param string $source_lang  The language of the source, if known.
+	 *
+	 * @return object|null The WPML translation record, with element_id and language_code.
+	 */
+	protected function get_trid_original( $trid, $element_type, $source_lang = '' ) {
+		$translations = apply_filters( 'wpml_get_element_translations', null, $trid, $element_type );
+		if ( empty( $translations ) || ! is_array( $translations ) ) {
+			return null;
+		}
+
+		if ( $source_lang && isset( $translations[ $source_lang ] ) && is_object( $translations[ $source_lang ] ) ) {
+			return $translations[ $source_lang ];
+		}
+
+		foreach ( $translations as $translation ) {
+			if ( is_object( $translation ) && ! empty( $translation->original ) ) {
+				return $translation;
+			}
+		}
+
+		return null;
+	}
+
+	/**
+	 * Check whether WPML copies one of the fields to translations.
+	 *
+	 * @param string   $object_type The object type, 'post' or 'term'.
+	 * @param string[] $meta_keys   The meta keys.
+	 *
+	 * @return bool
+	 */
+	public function has_copied_field( $object_type, array $meta_keys ) {
+		$setting = 'term' === $object_type ? 'custom_term_fields_translation' : 'custom_fields_translation';
+		$modes   = apply_filters( 'wpml_sub_setting', null, 'translation-management', $setting );
+
+		if ( ! is_array( $modes ) ) {
+			return false;
+		}
+
+		foreach ( $meta_keys as $meta_key ) {
+			if ( isset( $modes[ $meta_key ] ) && self::COPY_CUSTOM_FIELD === (int) $modes[ $meta_key ] ) {
+				return true;
+			}
+		}
+
+		return false;
 	}
 
 	/**
