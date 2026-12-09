@@ -1,5 +1,5 @@
 {
-  "core": "https://wordpress.org/wordpress-7.2-RC4.zip",
+  "core": "WordPress/WordPress#7.2",
   "phpVersion": "8.5",
   "plugins": ["."],
   "config": {
