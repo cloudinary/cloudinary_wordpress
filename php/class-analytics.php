@@ -85,6 +85,13 @@ class Analytics {
 	const EVER_CONNECTED = '_cloudinary_ever_connected';
 
 	/**
+	 * Option key holding the plugin version last installed or activated, which
+	 * the next activation compares against. Unlike `db_version`, the schema
+	 * version, it follows downgrades too.
+	 */
+	const INSTALLED_VERSION = '_cloudinary_installed_version';
+
+	/**
 	 * Option key marking the feature-config snapshot as sent (per cloud_name).
 	 */
 	const FEATURE_SNAPSHOT_FLAG = '_cloudinary_feature_snapshot_emitted';
@@ -331,16 +338,20 @@ class Analytics {
 	/**
 	 * Records the activation type on plugin activation (funnel step 1).
 	 *
-	 * Runs from the activation hook (`Utils::install`). Detects the activation
-	 * type, then stashes a transient that the next admin load turns into a
-	 * `plugin_activated` event — by which point the full mandatory params and
-	 * `session_id` are available.
+	 * Runs from `Utils::install`, which both the activation hook and the
+	 * `cloudinary_version_upgrade` action call: the latter is how a normal
+	 * update, which doesn't fire the activation hook, is reported as an
+	 * upgrade. Detects the activation type, then stashes a transient that the
+	 * next admin load turns into a `plugin_activated` event — by which point
+	 * the full mandatory params and `session_id` are available.
 	 *
-	 * - `upgrade` / `downgrade`: the persisted install marker (`db_version`)
-	 *   is older / newer than the current version.
+	 * The type compares the current version against the one last recorded
+	 * here, or, on sites that haven't recorded one yet, `db_version`:
+	 *
+	 * - `upgrade` / `downgrade`: the recorded version is older / newer.
 	 * - `reactivation`: same version, and the site has connected to
 	 *   Cloudinary before.
-	 * - `fresh_install`: anything else. The install marker survives
+	 * - `fresh_install`: anything else. The recorded version survives
 	 *   deactivation and deleting the plugin from the Plugins screen, so a
 	 *   site that never connected is a new user even when it has one.
 	 *
@@ -352,21 +363,26 @@ class Analytics {
 	public static function stash_activation() {
 		try {
 			$current        = get_plugin_instance()->version;
-			$db_version     = get_option( Sync::META_KEYS['db_version'] );
+			$installed      = get_option( self::INSTALLED_VERSION );
 			$ever_connected = self::has_ever_connected();
 
-			if ( empty( $db_version ) ) {
+			if ( empty( $installed ) ) {
+				// Sites from before the version was recorded here.
+				$installed = get_option( Sync::META_KEYS['db_version'] );
+			}
+
+			if ( empty( $installed ) ) {
 				$type     = 'fresh_install';
 				$previous = null;
-			} elseif ( version_compare( $db_version, $current, '<' ) ) {
+			} elseif ( version_compare( $installed, $current, '<' ) ) {
 				$type     = 'upgrade';
-				$previous = $db_version;
-			} elseif ( version_compare( $db_version, $current, '>' ) ) {
+				$previous = $installed;
+			} elseif ( version_compare( $installed, $current, '>' ) ) {
 				$type     = 'downgrade';
-				$previous = $db_version;
+				$previous = $installed;
 			} elseif ( $ever_connected ) {
 				$type     = 'reactivation';
-				$previous = $db_version;
+				$previous = $installed;
 			} else {
 				$type     = 'fresh_install';
 				$previous = null;
@@ -397,6 +413,9 @@ class Analytics {
 				),
 				HOUR_IN_SECONDS
 			);
+
+			// Only read on the next activation.
+			update_option( self::INSTALLED_VERSION, $current, false );
 		} catch ( \Throwable $e ) {
 			// Fail silent: activation must never break.
 			return;
@@ -433,7 +452,9 @@ class Analytics {
 	 *
 	 * Runs on every admin load, independently of the analytics switch, since
 	 * nothing leaves the site. The connection state is already in memory and
-	 * the marker is autoloaded, so this costs no query either way.
+	 * the marker is autoloaded once stored, so this costs at most one query,
+	 * once per site: on the first connected load, while the marker is
+	 * missing.
 	 *
 	 * @return void
 	 */

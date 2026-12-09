@@ -633,6 +633,7 @@ class Deactivation {
 				Analytics::FIRST_API_FLAG,
 				Analytics::FEATURE_SNAPSHOT_FLAG,
 				Analytics::EVER_CONNECTED,
+				Analytics::INSTALLED_VERSION,
 				// The table it versions is dropped too, and a reinstall must
 				// count as a fresh install.
 				Sync::META_KEYS['db_version'],

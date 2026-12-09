@@ -7,6 +7,7 @@
 
 use Cloudinary\Analytics;
 use Cloudinary\Connect;
+use Cloudinary\Deactivation;
 use Cloudinary\Sync;
 use Cloudinary\Utils;
 use function Cloudinary\get_plugin_instance;
@@ -115,6 +116,7 @@ class Test_Analytics_Activation_Type extends WP_UnitTestCase {
 			Sync::META_KEYS['db_version'],
 			Connect::META_KEYS['signature'],
 			Analytics::EVER_CONNECTED,
+			Analytics::INSTALLED_VERSION,
 			Analytics::LAST_ACTIVE,
 			Analytics::FEATURE_SNAPSHOT_FLAG,
 			Analytics::FIRST_API_FLAG,
@@ -258,9 +260,9 @@ class Test_Analytics_Activation_Type extends WP_UnitTestCase {
 	}
 
 	/**
-	 * Installing records the installed version even when no upgrade step
-	 * runs, so the next activation of the same version is a reactivation
-	 * rather than another upgrade.
+	 * Installing records the installed version, so the next activation of
+	 * the same version is a reactivation rather than another upgrade. The
+	 * schema version is left to the upgrade steps, none of which runs here.
 	 *
 	 * @return void
 	 */
@@ -271,11 +273,63 @@ class Test_Analytics_Activation_Type extends WP_UnitTestCase {
 		Utils::install();
 
 		$this->assertSame( 'upgrade', get_transient( Analytics::PENDING_ACTIVATION )['activation_type'] );
-		$this->assertSame( self::VERSION, get_option( Sync::META_KEYS['db_version'] ) );
+		$this->assertSame( self::VERSION, get_option( Analytics::INSTALLED_VERSION ) );
+		$this->assertSame( '3.3.5', get_option( Sync::META_KEYS['db_version'] ) );
 
 		Utils::install();
 
 		$this->assertSame( 'reactivation', get_transient( Analytics::PENDING_ACTIVATION )['activation_type'] );
+	}
+
+	/**
+	 * A downgrade is recorded for analytics without lowering the schema
+	 * version, so a later upgrade doesn't run upgrade steps again.
+	 *
+	 * @return void
+	 */
+	public function test_install_downgrade_keeps_the_schema_version() {
+		update_option( Sync::META_KEYS['db_version'], '3.5.0' );
+		update_option( Analytics::INSTALLED_VERSION, '3.5.0' );
+		update_option( Analytics::EVER_CONNECTED, 1 );
+
+		Utils::install();
+
+		$pending = get_transient( Analytics::PENDING_ACTIVATION );
+		$this->assertSame( 'downgrade', $pending['activation_type'] );
+		$this->assertSame( '3.5.0', $pending['previous_version'] );
+		$this->assertSame( '3.5.0', get_option( Sync::META_KEYS['db_version'] ) );
+		$this->assertSame( self::VERSION, get_option( Analytics::INSTALLED_VERSION ) );
+
+		Utils::install();
+
+		$this->assertSame( 'reactivation', get_transient( Analytics::PENDING_ACTIVATION )['activation_type'] );
+	}
+
+	/**
+	 * The plugin's uninstall clean-up removes the markers, so a reinstall is
+	 * a fresh install.
+	 *
+	 * Runs in its own process: the clean-up also deletes every setting from
+	 * the plugin's in-memory state, which the other tests rely on.
+	 *
+	 * @runInSeparateProcess
+	 * @preserveGlobalState disabled
+	 *
+	 * @return void
+	 */
+	public function test_uninstall_cleanup_removes_the_markers() {
+		update_option( Sync::META_KEYS['db_version'], self::VERSION );
+		update_option( Analytics::INSTALLED_VERSION, self::VERSION );
+		update_option( Analytics::EVER_CONNECTED, 1 );
+
+		$cleanup = new ReflectionMethod( Deactivation::class, 'cleanup_options' );
+		$cleanup->setAccessible( true );
+		$cleanup->invoke( get_plugin_instance()->get_component( 'deactivation' ) );
+
+		$this->assertFalse( get_option( Sync::META_KEYS['db_version'] ) );
+		$this->assertFalse( get_option( Analytics::INSTALLED_VERSION ) );
+		$this->assertFalse( get_option( Analytics::EVER_CONNECTED ) );
+		$this->assertSame( 'fresh_install', $this->activate()['activation_type'] );
 	}
 
 	/**
@@ -293,8 +347,9 @@ class Test_Analytics_Activation_Type extends WP_UnitTestCase {
 		$this->assertSame( $older, $pending['previous_version'] );
 		$this->assertFalse( $pending['ever_connected'] );
 
+		// The recorded version takes precedence over db_version.
 		$newer = '3.5.0';
-		update_option( Sync::META_KEYS['db_version'], $newer );
+		update_option( Analytics::INSTALLED_VERSION, $newer );
 		update_option( Analytics::EVER_CONNECTED, 1 );
 		$pending = $this->activate();
 
