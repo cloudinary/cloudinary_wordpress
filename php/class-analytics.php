@@ -66,6 +66,7 @@ class Analytics {
 		add_action( 'admin_init', array( $this, 'maybe_send_smoke_event' ) );
 		add_action( 'admin_init', array( $this, 'maybe_send_pending_activation' ) );
 		add_action( 'admin_init', array( $this, 'maybe_send_feature_snapshot' ) );
+		add_action( 'admin_init', array( $this, 'maybe_mark_ever_connected' ) );
 		add_action( 'cloudinary_uploaded_asset', array( $this, 'maybe_first_api_consumption' ), 10, 2 );
 	}
 
@@ -75,6 +76,20 @@ class Analytics {
 	const PENDING_ACTIVATION = '_cloudinary_pending_activation';
 	const LAST_ACTIVE        = '_cloudinary_last_active';
 	const FIRST_API_FLAG     = '_cloudinary_first_api_emitted';
+
+	/**
+	 * Option key marking that the site has connected to Cloudinary at least
+	 * once. Kept through disconnects and deactivation; removed by the
+	 * plugin's uninstall clean-up.
+	 */
+	const EVER_CONNECTED = '_cloudinary_ever_connected';
+
+	/**
+	 * Option key holding the plugin version last installed or activated, which
+	 * the next activation compares against. Unlike `db_version`, the schema
+	 * version, it follows downgrades too.
+	 */
+	const INSTALLED_VERSION = '_cloudinary_installed_version';
 
 	/**
 	 * Option key marking the feature-config snapshot as sent (per cloud_name).
@@ -218,9 +233,8 @@ class Analytics {
 	 *              that sends the snapshot ran, so the flag was never set.
 	 *
 	 * A site connected through the constant before any admin page loads is
-	 * only recognised as a setup on a fresh install. A reinstall after the
-	 * uninstall clean-up (which keeps the plugin's DB version) and subsites of
-	 * a network activation report `upgrade` instead. So can a site whose
+	 * only recognised as a setup on a fresh install. Subsites of a network
+	 * activation report `upgrade` instead. So can a site whose
 	 * unconnected admin load writes the "not set up" marker while another
 	 * admin load, already connected, is claiming the send: that request
 	 * cached the flag as missing, so its add_option() overwrites the marker.
@@ -324,34 +338,60 @@ class Analytics {
 	/**
 	 * Records the activation type on plugin activation (funnel step 1).
 	 *
-	 * Runs from the activation hook (`Utils::install`). Detects fresh install /
-	 * reactivation / upgrade / downgrade from the persisted install marker
-	 * (`db_version`) vs. the current version, then stashes a transient that the
-	 * next admin load turns into a `plugin_activated` event — by which point the
-	 * full mandatory params and `session_id` are available.
+	 * Runs from `Utils::install`, which both the activation hook and the
+	 * `cloudinary_version_upgrade` action call: the latter is how a normal
+	 * update, which doesn't fire the activation hook, is reported as an
+	 * upgrade. Detects the activation type, then stashes a transient that the
+	 * next admin load turns into a `plugin_activated` event — by which point
+	 * the full mandatory params and `session_id` are available.
+	 *
+	 * The type compares the current version against the one last recorded
+	 * here, or, on sites that haven't recorded one yet, `db_version`:
+	 *
+	 * - `upgrade` / `downgrade`: the recorded version is older / newer.
+	 * - `reactivation`: same version, and the site has connected to
+	 *   Cloudinary before.
+	 * - `fresh_install`: anything else. The recorded version survives
+	 *   deactivation and deleting the plugin from the Plugins screen, so a
+	 *   site that never connected is a new user even when it has one.
+	 *
+	 * On a network activation the hook runs once, for the main site, so the
+	 * type reflects the main site only.
 	 *
 	 * @return void
 	 */
 	public static function stash_activation() {
 		try {
-			$current    = get_plugin_instance()->version;
-			$db_version = get_option( Sync::META_KEYS['db_version'] );
+			$current        = get_plugin_instance()->version;
+			$installed      = get_option( self::INSTALLED_VERSION );
+			$ever_connected = self::has_ever_connected();
 
-			if ( empty( $db_version ) ) {
+			if ( empty( $installed ) ) {
+				// Sites from before the version was recorded here.
+				$installed = get_option( Sync::META_KEYS['db_version'] );
+			}
+
+			if ( empty( $installed ) ) {
 				$type     = 'fresh_install';
 				$previous = null;
+			} elseif ( version_compare( $installed, $current, '<' ) ) {
+				$type     = 'upgrade';
+				$previous = $installed;
+			} elseif ( version_compare( $installed, $current, '>' ) ) {
+				$type     = 'downgrade';
+				$previous = $installed;
+			} elseif ( $ever_connected ) {
+				$type     = 'reactivation';
+				$previous = $installed;
+			} else {
+				$type     = 'fresh_install';
+				$previous = null;
+			}
+
+			if ( 'fresh_install' === $type ) {
 				// A fresh install's first feature snapshot is a setup, even
 				// when it is connected through the constant from the start.
 				add_option( self::FEATURE_SNAPSHOT_FLAG, '', '', true );
-			} elseif ( version_compare( $db_version, $current, '<' ) ) {
-				$type     = 'upgrade';
-				$previous = $db_version;
-			} elseif ( version_compare( $db_version, $current, '>' ) ) {
-				$type     = 'downgrade';
-				$previous = $db_version;
-			} else {
-				$type     = 'reactivation';
-				$previous = $db_version;
 			}
 
 			$days_since_last_active = null;
@@ -369,13 +409,62 @@ class Analytics {
 					'previous_version'       => $previous,
 					'new_version'            => $current,
 					'days_since_last_active' => $days_since_last_active,
+					'ever_connected'         => $ever_connected,
 				),
 				HOUR_IN_SECONDS
 			);
+
+			// Only read on the next activation.
+			update_option( self::INSTALLED_VERSION, $current, false );
 		} catch ( \Throwable $e ) {
 			// Fail silent: activation must never break.
 			return;
 		}
+	}
+
+	/**
+	 * Whether the site has connected to Cloudinary at least once.
+	 *
+	 * Runs from the activation hook, before the components are set up, so it
+	 * only reads options and constants. Besides the marker, it accepts the
+	 * signs a site that connected before the marker existed can leave, and
+	 * which survive a disconnect where noted:
+	 *
+	 * - a stored connection signature (removed on disconnect);
+	 * - the cloud name the feature snapshot or first upload was sent for
+	 *   (kept on disconnect);
+	 * - the `CLOUDINARY_CONNECTION_STRING` constant, whose connection is
+	 *   never stored.
+	 *
+	 * @return bool
+	 */
+	public static function has_ever_connected() {
+		return (bool) get_option( self::EVER_CONNECTED )
+			|| defined( 'CLOUDINARY_CONNECTION_STRING' )
+			|| (bool) get_option( Connect::META_KEYS['signature'] )
+			|| (bool) get_option( self::FEATURE_SNAPSHOT_FLAG )
+			|| (bool) get_option( self::FIRST_API_FLAG );
+	}
+
+	/**
+	 * Records that the site has connected to Cloudinary, so that a later
+	 * reactivation is told apart from a new user's install.
+	 *
+	 * Runs on every admin load, independently of the analytics switch, since
+	 * nothing leaves the site. The connection state is already in memory and
+	 * the marker is autoloaded once stored, so this costs at most one query,
+	 * once per site: on the first connected load, while the marker is
+	 * missing.
+	 *
+	 * @return void
+	 */
+	public function maybe_mark_ever_connected() {
+		$connect = $this->plugin->get_component( 'connect' );
+		if ( ! $connect || ! $connect->is_connected() || get_option( self::EVER_CONNECTED ) ) {
+			return;
+		}
+
+		add_option( self::EVER_CONNECTED, 1, '', true );
 	}
 
 	/**
@@ -411,6 +500,9 @@ class Analytics {
 		}
 		if ( isset( $pending['days_since_last_active'] ) ) {
 			$params['days_since_last_active'] = $pending['days_since_last_active'];
+		}
+		if ( isset( $pending['ever_connected'] ) ) {
+			$params['ever_connected'] = (bool) $pending['ever_connected'];
 		}
 
 		$this->track( 'plugin_activated', 'activation_funnel', 1, $params );
