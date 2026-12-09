@@ -437,26 +437,28 @@ class Rest_Assets {
 			$start = $limit * $page - 1;
 		}
 		if ( empty( $cache ) ) {
-			$search_ext = null;
+			$where = "parent_path = %s AND post_state != 'inherit'";
+			$args  = array( $cache_point->post_title );
 			if ( ! empty( $search ) ) {
 				if ( is_numeric( $search ) ) {
-					$search_ext = $wpdb->prepare( ' AND post_id = %d', (int) $search );
+					$where .= ' AND post_id = %d';
+					$args[] = (int) $search;
 				} else {
-					$search_ext = " AND sized_url LIKE '%%{$search}%%'";
+					$where .= ' AND sized_url LIKE %s';
+					$args[] = '%' . $wpdb->esc_like( $search ) . '%';
 				}
 			}
 
+			// $where holds only fixed SQL and placeholders; all values are in $args.
 			$cache          = array();
 			$prepare        = $wpdb->prepare(
-				"SELECT COUNT( id ) as total FROM $wpdb->cld_table WHERE parent_path = %s AND post_state != 'inherit' {$search_ext};", // phpcs:ignore WordPress.DB.PreparedSQL
-				$cache_point->post_title
+				"SELECT COUNT( id ) as total FROM $wpdb->cld_table WHERE {$where};", // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare
+				$args
 			);
 			$cache['total'] = (int) $wpdb->get_var( $prepare ); // phpcs:ignore WordPress.DB
-			$prepare        = $wpdb->prepare(
-				"SELECT * FROM $wpdb->cld_table WHERE public_id IS NOT NULL && parent_path = %s AND post_state != 'inherit' {$search_ext} limit %d,%d;", // phpcs:ignore WordPress.DB.PreparedSQL
-				$cache_point->post_title,
-				$start,
-				$limit
+			$prepare        = $wpdb->prepare( // phpcs:ignore WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber
+				"SELECT * FROM $wpdb->cld_table WHERE public_id IS NOT NULL && {$where} limit %d,%d;", // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+				array_merge( $args, array( $start, $limit ) )
 			);
 			$cache['items'] = $wpdb->get_results( $prepare, ARRAY_A ); // phpcs:ignore WordPress.DB
 			wp_cache_set( $id, $cache, 'cld_query' );
