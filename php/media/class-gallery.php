@@ -368,6 +368,8 @@ class Gallery extends Settings_Component {
 	/**
 	 * Fetches image public id and transformations.
 	 *
+	 * Images that are not image attachments, or that the current user can't access, are skipped.
+	 *
 	 * @param array|int[]|array[] $images An array of image IDs or a multi-dimensional array with url and id keys.
 	 *
 	 * @return array
@@ -376,7 +378,11 @@ class Gallery extends Settings_Component {
 		$image_data = array();
 
 		foreach ( $images as $index => $image ) {
-			$image_id = is_int( $image ) ? $image : $image['id'];
+			$image_id = $this->get_image_id( $image );
+
+			if ( ! $image_id || ! $this->can_access_image( $image_id ) ) {
+				continue;
+			}
 
 			$transformations = null;
 			$data            = array();
@@ -386,6 +392,11 @@ class Gallery extends Settings_Component {
 
 			// Fetch the public id by either syncing NOW or getting the current public id.
 			if ( ! $this->media->has_public_id( $image_id ) ) {
+				// Syncing uploads the asset to Cloudinary, so it requires the capability to upload files.
+				if ( ! current_user_can( 'upload_files' ) ) {
+					continue;
+				}
+
 				$res = $this->media->sync->managers['upload']->upload_asset( $image_id );
 
 				if ( is_wp_error( $res ) ) {
@@ -408,6 +419,42 @@ class Gallery extends Settings_Component {
 	}
 
 	/**
+	 * Get the attachment ID of an image sent to the image data endpoint.
+	 *
+	 * @param mixed $image An image ID, or an array with an id key.
+	 *
+	 * @return int The attachment ID, or 0 if it's not an image attachment.
+	 */
+	protected function get_image_id( $image ) {
+		if ( is_array( $image ) ) {
+			$image = isset( $image['id'] ) ? $image['id'] : 0;
+		}
+
+		$image_id = filter_var( $image, FILTER_VALIDATE_INT, array( 'options' => array( 'min_range' => 1 ) ) );
+
+		// The gallery block only accepts images.
+		if ( ! $image_id || 'attachment' !== get_post_type( $image_id ) || 0 !== strpos( (string) get_post_mime_type( $image_id ), 'image/' ) ) {
+			return 0;
+		}
+
+		return $image_id;
+	}
+
+	/**
+	 * Check if the current user can access an image in the gallery block.
+	 *
+	 * Users who can upload files can pick any attachment in the Media Library, whatever post it's attached
+	 * to, so they can access any image. Other users can only access the images they can read.
+	 *
+	 * @param int $image_id The attachment ID.
+	 *
+	 * @return bool
+	 */
+	protected function can_access_image( $image_id ) {
+		return current_user_can( 'upload_files' ) || current_user_can( 'read_post', $image_id );
+	}
+
+	/**
 	 * This rest endpoint handler will fetch the public_id and transformations off of a list of images.
 	 *
 	 * @param \WP_REST_Request $request The request.
@@ -417,8 +464,8 @@ class Gallery extends Settings_Component {
 	public function rest_cloudinary_image_data( \WP_REST_Request $request ) {
 		$request_body = json_decode( $request->get_body(), true );
 
-		if ( empty( $request_body['images'] ) ) {
-			return new \WP_Error( 400, 'The "images" key must be present in the request body.' );
+		if ( empty( $request_body['images'] ) || ! is_array( $request_body['images'] ) ) {
+			return new \WP_Error( 'cloudinary_invalid_images', 'The "images" key must be present in the request body, as an array.', array( 'status' => 400 ) );
 		}
 
 		$image_data = $this->get_image_data( $request_body['images'] );
