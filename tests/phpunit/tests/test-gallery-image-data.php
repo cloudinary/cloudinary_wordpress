@@ -9,7 +9,7 @@
  */
 
 /**
- * Covers Gallery::get_image_data().
+ * Covers Gallery::get_image_data() and the image_data REST endpoint.
  */
 class Test_Gallery_Image_Data extends WP_UnitTestCase {
 
@@ -33,6 +33,13 @@ class Test_Gallery_Image_Data extends WP_UnitTestCase {
 	 * @var int
 	 */
 	protected static $contributor_id;
+
+	/**
+	 * The subscriber user ID.
+	 *
+	 * @var int
+	 */
+	protected static $subscriber_id;
 
 	/**
 	 * The media stub.
@@ -66,6 +73,7 @@ class Test_Gallery_Image_Data extends WP_UnitTestCase {
 		self::$admin_id       = $factory->user->create( array( 'role' => 'administrator' ) );
 		self::$author_id      = $factory->user->create( array( 'role' => 'author' ) );
 		self::$contributor_id = $factory->user->create( array( 'role' => 'contributor' ) );
+		self::$subscriber_id  = $factory->user->create( array( 'role' => 'subscriber' ) );
 	}
 
 	/**
@@ -85,6 +93,43 @@ class Test_Gallery_Image_Data extends WP_UnitTestCase {
 
 		$this->gallery        = ( new ReflectionClass( \Cloudinary\Media\Gallery::class ) )->newInstanceWithoutConstructor();
 		$this->gallery->media = $this->media;
+	}
+
+	/**
+	 * Reset the REST server, so the next test registers its routes again.
+	 *
+	 * @return void
+	 */
+	public function tear_down() {
+		global $wp_rest_server;
+
+		$wp_rest_server = null;
+
+		parent::tear_down();
+	}
+
+	/**
+	 * Send a request to the image_data endpoint, served by the gallery under test.
+	 *
+	 * @param int    $user_id The user.
+	 * @param string $body    The request body.
+	 *
+	 * @return WP_REST_Response
+	 */
+	protected function dispatch( $user_id, $body ) {
+		global $wp_rest_server;
+
+		remove_all_filters( 'cloudinary_api_rest_endpoints' );
+		add_filter( 'cloudinary_api_rest_endpoints', array( $this->gallery, 'rest_endpoints' ) );
+		$wp_rest_server = null;
+
+		wp_set_current_user( $user_id );
+
+		$request = new WP_REST_Request( 'POST', '/cloudinary/v1/image_data' );
+		$request->set_header( 'content-type', 'application/json' );
+		$request->set_body( $body );
+
+		return rest_get_server()->dispatch( $request );
 	}
 
 	/**
@@ -129,7 +174,7 @@ class Test_Gallery_Image_Data extends WP_UnitTestCase {
 	}
 
 	/**
-	 * Get the image data as the given user, in the format the block editor sends.
+	 * Get the image data as the given user, with the access checks of the block editor endpoint.
 	 *
 	 * @param int   $user_id The user.
 	 * @param array $images  The images.
@@ -139,7 +184,7 @@ class Test_Gallery_Image_Data extends WP_UnitTestCase {
 	protected function get_image_ids( $user_id, array $images ) {
 		wp_set_current_user( $user_id );
 
-		return array_map( 'intval', wp_list_pluck( $this->gallery->get_image_data( $images ), 'attachmentId' ) );
+		return array_map( 'intval', wp_list_pluck( $this->gallery->get_image_data( $images, true ), 'attachmentId' ) );
 	}
 
 	/**
@@ -170,7 +215,7 @@ class Test_Gallery_Image_Data extends WP_UnitTestCase {
 					'publicId'     => 'unattached',
 				),
 			),
-			$this->gallery->get_image_data( array( array( 'id' => $image_id ) ) )
+			$this->gallery->get_image_data( array( array( 'id' => $image_id ) ), true )
 		);
 	}
 
@@ -207,7 +252,7 @@ class Test_Gallery_Image_Data extends WP_UnitTestCase {
 		$image_id = $this->create_image();
 
 		wp_set_current_user( self::$author_id );
-		$data = $this->gallery->get_image_data( array( array( 'id' => $image_id ) ) );
+		$data = $this->gallery->get_image_data( array( array( 'id' => $image_id ) ), true );
 
 		$this->assertSame( array( $image_id ), $this->upload->uploaded );
 		$this->assertSame(
@@ -241,6 +286,9 @@ class Test_Gallery_Image_Data extends WP_UnitTestCase {
 			array( 'url' => 'https://example.org/image.jpg' ),
 			array( 'id' => array( $image_id ) ),
 			'not-an-id',
+			true,
+			array( 'id' => true ),
+			(float) $image_id,
 			null,
 			0,
 			-1 * $image_id,
@@ -254,6 +302,53 @@ class Test_Gallery_Image_Data extends WP_UnitTestCase {
 	}
 
 	/**
+	 * Without access checks, as on WooCommerce product pages, any visitor gets every image, and unsynced
+	 * ones are uploaded on demand.
+	 *
+	 * @return void
+	 */
+	public function test_without_access_checks_logged_out_visitor_gets_all_images() {
+		$synced_id   = $this->create_image( $this->create_draft( self::$admin_id ), 'product-image' );
+		$unsynced_id = $this->create_image();
+
+		wp_set_current_user( 0 );
+		$data = $this->gallery->get_image_data( array( $synced_id, $unsynced_id ) );
+
+		$this->assertSame( array( $synced_id, $unsynced_id ), array_map( 'intval', wp_list_pluck( $data, 'attachmentId' ) ) );
+		$this->assertSame( array( $unsynced_id ), $this->upload->uploaded );
+	}
+
+	/**
+	 * The endpoint applies the access checks.
+	 *
+	 * @return void
+	 */
+	public function test_endpoint_checks_access() {
+		$image_id = $this->create_image( $this->create_draft( self::$admin_id ), 'private-draft-image' );
+		$body     = wp_json_encode( array( 'images' => array( array( 'id' => $image_id ) ) ) );
+
+		$response = $this->dispatch( self::$contributor_id, $body );
+		$this->assertSame( 200, $response->get_status() );
+		$this->assertSame( array(), $response->get_data() );
+
+		$response = $this->dispatch( self::$author_id, $body );
+		$this->assertSame( 200, $response->get_status() );
+		$this->assertSame( array( $image_id ), wp_list_pluck( $response->get_data(), 'attachmentId' ) );
+	}
+
+	/**
+	 * A user who can't edit posts can't use the endpoint.
+	 *
+	 * @return void
+	 */
+	public function test_endpoint_forbidden_for_subscriber() {
+		$image_id = $this->create_image( 0, 'unattached' );
+		$response = $this->dispatch( self::$subscriber_id, wp_json_encode( array( 'images' => array( $image_id ) ) ) );
+
+		$this->assertSame( 403, $response->get_status() );
+	}
+
+	/**
 	 * The endpoint rejects a request without a list of images, with a 400 status.
 	 *
 	 * @dataProvider data_invalid_request_bodies
@@ -263,14 +358,10 @@ class Test_Gallery_Image_Data extends WP_UnitTestCase {
 	 * @return void
 	 */
 	public function test_endpoint_rejects_invalid_images( $body ) {
-		wp_set_current_user( self::$admin_id );
+		$response = $this->dispatch( self::$admin_id, $body );
 
-		$request = new WP_REST_Request( 'POST', '/cloudinary/v1/image_data' );
-		$request->set_body( $body );
-		$response = $this->gallery->rest_cloudinary_image_data( $request );
-
-		$this->assertWPError( $response );
-		$this->assertSame( 400, $response->get_error_data()['status'] );
+		$this->assertSame( 400, $response->get_status() );
+		$this->assertSame( 'cloudinary_invalid_images', $response->get_data()['code'] );
 	}
 
 	/**
