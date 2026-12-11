@@ -14,7 +14,7 @@
     "wp-coding-standards/wpcs": "^3.0",
     "phpstan/phpstan": "^2.0",
     "szepeviktor/phpstan-wordpress": "^2.0",
-    "php-stubs/wp-cli-stubs": "^2.10",
+    "php-stubs/wp-cli-stubs": "^3.0",
     "php-stubs/woocommerce-stubs": "^11.0",
     "phpunit/phpunit": "^9.6@stable",
     "yoast/phpunit-polyfills": "^4.0@stable"
