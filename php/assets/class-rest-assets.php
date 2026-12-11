@@ -332,8 +332,14 @@ class Rest_Assets {
 	 * @return WP_REST_Response
 	 */
 	public function rest_get_caches( $request ) {
-		$url          = $request->get_param( 'ID' );
-		$parent       = $this->assets->get_asset_parent( $url );
+		$url    = $request->get_param( 'ID' );
+		$parent = $this->assets->get_asset_parent( $url );
+		if ( ! $parent instanceof \WP_Post ) {
+			// The admin UI has no error handling for this request, so an
+			// empty result is safer than a WP_Error for an unknown path.
+			return rest_ensure_response( $this->get_empty_result() );
+		}
+
 		$search       = $request->get_param( 'search' );
 		$page         = $request->get_param( 'page' );
 		$current_page = $page ? $page : 1;
@@ -428,6 +434,9 @@ class Rest_Assets {
 	public function get_assets( $id, $search = null, $page = 1 ) {
 		global $wpdb;
 		$cache_point = get_post( $id );
+		if ( is_null( $cache_point ) ) {
+			return $this->get_empty_result();
+		}
 
 		$wpdb->cld_table = Utils::get_relationship_table();
 		$cache           = wp_cache_get( $id, 'cld_query' );
@@ -437,41 +446,33 @@ class Rest_Assets {
 			$start = $limit * $page - 1;
 		}
 		if ( empty( $cache ) ) {
-			$search_ext = null;
+			$where = "parent_path = %s AND post_state != 'inherit'";
+			$args  = array( $cache_point->post_title );
 			if ( ! empty( $search ) ) {
 				if ( is_numeric( $search ) ) {
-					$search_ext = $wpdb->prepare( ' AND post_id = %d', (int) $search );
+					$where .= ' AND post_id = %d';
+					$args[] = (int) $search;
 				} else {
-					$search_ext = " AND sized_url LIKE '%%{$search}%%'";
+					$where .= ' AND sized_url LIKE %s';
+					$args[] = '%' . $wpdb->esc_like( $search ) . '%';
 				}
 			}
 
+			// $where holds only fixed SQL and placeholders; all values are in $args.
 			$cache          = array();
 			$prepare        = $wpdb->prepare(
-				"SELECT COUNT( id ) as total FROM $wpdb->cld_table WHERE parent_path = %s AND post_state != 'inherit' {$search_ext};", // phpcs:ignore WordPress.DB.PreparedSQL
-				$cache_point->post_title
+				"SELECT COUNT( id ) as total FROM $wpdb->cld_table WHERE {$where};", // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare
+				$args
 			);
 			$cache['total'] = (int) $wpdb->get_var( $prepare ); // phpcs:ignore WordPress.DB
-			$prepare        = $wpdb->prepare(
-				"SELECT * FROM $wpdb->cld_table WHERE public_id IS NOT NULL && parent_path = %s AND post_state != 'inherit' {$search_ext} limit %d,%d;", // phpcs:ignore WordPress.DB.PreparedSQL
-				$cache_point->post_title,
-				$start,
-				$limit
+			$prepare        = $wpdb->prepare( // phpcs:ignore WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber
+				"SELECT * FROM $wpdb->cld_table WHERE public_id IS NOT NULL && {$where} limit %d,%d;", // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+				array_merge( $args, array( $start, $limit ) )
 			);
 			$cache['items'] = $wpdb->get_results( $prepare, ARRAY_A ); // phpcs:ignore WordPress.DB
 			wp_cache_set( $id, $cache, 'cld_query' );
 		}
 
-		$default = array(
-			'items'        => array(),
-			'total'        => $cache['total'],
-			'total_pages'  => 1,
-			'current_page' => 1,
-			'nav_text'     => __( 'No items cached.', 'cloudinary' ),
-		);
-		if ( is_null( $cache_point ) ) {
-			return $default;
-		}
 		$items = array();
 		foreach ( $cache['items'] as $item ) {
 			$items[] = $this->assets->build_item( $item );
@@ -500,5 +501,20 @@ class Rest_Assets {
 		}
 
 		return $return;
+	}
+
+	/**
+	 * Get the result for a cache point that has no items to list.
+	 *
+	 * @return array
+	 */
+	protected function get_empty_result() {
+		return array(
+			'items'        => array(),
+			'total'        => 0,
+			'total_pages'  => 1,
+			'current_page' => 1,
+			'nav_text'     => __( 'No items cached.', 'cloudinary' ),
+		);
 	}
 }

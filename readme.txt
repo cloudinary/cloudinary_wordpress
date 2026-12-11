@@ -2,7 +2,7 @@
 Contributors: Cloudinary, XWP, Automattic
 Tags: image-optimizer, core-web-vitals, video, resize, performance
 Requires at least: 6.3
-Tested up to: 7.1.4
+Tested up to: 7.2
 Requires PHP: 7.4
 Stable tag: STABLETAG
 License: GPLv2

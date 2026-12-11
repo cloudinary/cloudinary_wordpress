@@ -342,15 +342,7 @@ class Filter {
 
 			// Add front end features.
 			if ( ! is_admin() ) {
-				// Check if there is a class set. ( for srcset images in case of a manual url added ).
-				if ( false === strpos( $new_tag, ' class=' ) ) {
-					// Add in the class name.
-					$new_tag = str_replace( '/>', ' class="wp-image-' . $attachment_id . '"/>', $new_tag );
-				}
-				// Apply lazy loading attribute.
-				if ( apply_filters( 'wp_lazy_loading_enabled', true ) && false === strpos( $new_tag, 'loading="lazy"' ) ) {
-					$new_tag = str_replace( '/>', ' loading="lazy" />', $new_tag );
-				}
+				$new_tag = $this->add_front_end_attributes( $new_tag, $attachment_id );
 
 				// If Cloudinary player is active, this is replaced there.
 				if ( ! $this->media->video->player_enabled() ) {
@@ -368,6 +360,32 @@ class Filter {
 		}
 
 		return $this->filter_video_shortcodes( $content );
+	}
+
+	/**
+	 * Add the front end attributes to a media tag.
+	 *
+	 * The loading and fetchpriority attributes are not added here. This content is saved to the
+	 * database, and a stored loading="lazy" would stop WordPress core from detecting the above the
+	 * fold images when it renders the content with wp_filter_content_tags().
+	 *
+	 * @param string $tag           The media tag.
+	 * @param int    $attachment_id The attachment ID.
+	 *
+	 * @return string
+	 */
+	public function add_front_end_attributes( $tag, $attachment_id ) {
+		$processor = new \WP_HTML_Tag_Processor( $tag );
+		if ( ! $processor->next_tag() ) {
+			return $tag;
+		}
+
+		// Add the class name for srcset images, in case of a manual URL added.
+		if ( null === $processor->get_attribute( 'class' ) ) {
+			$processor->set_attribute( 'class', 'wp-image-' . (int) $attachment_id );
+		}
+
+		return $processor->get_updated_html();
 	}
 
 	/**
