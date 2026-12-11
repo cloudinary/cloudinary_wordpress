@@ -368,15 +368,25 @@ class Gallery extends Settings_Component {
 	/**
 	 * Fetches image public id and transformations.
 	 *
-	 * @param array|int[]|array[] $images An array of image IDs or a multi-dimensional array with url and id keys.
+	 * With access checks, for images the current user picked in the block editor, images that are not image
+	 * attachments, or that the user can't access, are skipped, and unsynced images are only uploaded if the
+	 * user can upload files. Without them, for images the site itself delivers (e.g. on WooCommerce product
+	 * pages, for any visitor), every image is used and unsynced ones are uploaded on demand.
+	 *
+	 * @param array|int[]|array[] $images       An array of image IDs or a multi-dimensional array with url and id keys.
+	 * @param bool                $check_access Whether to check the current user's access to each image.
 	 *
 	 * @return array
 	 */
-	public function get_image_data( array $images ) {
+	public function get_image_data( array $images, $check_access = false ) {
 		$image_data = array();
 
 		foreach ( $images as $index => $image ) {
-			$image_id = is_int( $image ) ? $image : $image['id'];
+			$image_id = $this->get_image_id( $image );
+
+			if ( ! $image_id || ( $check_access && ! $this->can_access_image( $image_id ) ) ) {
+				continue;
+			}
 
 			$transformations = null;
 			$data            = array();
@@ -386,6 +396,11 @@ class Gallery extends Settings_Component {
 
 			// Fetch the public id by either syncing NOW or getting the current public id.
 			if ( ! $this->media->has_public_id( $image_id ) ) {
+				// Syncing uploads the asset to Cloudinary, so it requires the capability to upload files.
+				if ( $check_access && ! current_user_can( 'upload_files' ) ) {
+					continue;
+				}
+
 				$res = $this->media->sync->managers['upload']->upload_asset( $image_id );
 
 				if ( is_wp_error( $res ) ) {
@@ -408,6 +423,47 @@ class Gallery extends Settings_Component {
 	}
 
 	/**
+	 * Get the image ID from an image passed to get_image_data().
+	 *
+	 * @param mixed $image An image ID, or an array with an id key.
+	 *
+	 * @return int The image ID, or 0 if it's not a positive integer.
+	 */
+	protected function get_image_id( $image ) {
+		if ( is_array( $image ) ) {
+			$image = isset( $image['id'] ) ? $image['id'] : 0;
+		}
+
+		// Only integers and integer strings: filter_var() would also accept booleans.
+		if ( ! is_int( $image ) && ! is_string( $image ) ) {
+			return 0;
+		}
+
+		return (int) filter_var( $image, FILTER_VALIDATE_INT, array( 'options' => array( 'min_range' => 1 ) ) );
+	}
+
+	/**
+	 * Check if the current user can access an image in the gallery block.
+	 *
+	 * The image must be an image attachment, which is all the block accepts. The `image/` prefix also
+	 * covers 3D models (Gallery::GALLERY_GLB_MIME_TYPE), which the gallery supports: keep it as a prefix.
+	 *
+	 * Users who can upload files can pick any attachment in the Media Library, whatever post it's attached
+	 * to, so they can access any image. Other users can only access the images they can read.
+	 *
+	 * @param int $image_id The attachment ID.
+	 *
+	 * @return bool
+	 */
+	protected function can_access_image( $image_id ) {
+		if ( 'attachment' !== get_post_type( $image_id ) || 0 !== strpos( (string) get_post_mime_type( $image_id ), 'image/' ) ) {
+			return false;
+		}
+
+		return current_user_can( 'upload_files' ) || current_user_can( 'read_post', $image_id );
+	}
+
+	/**
 	 * This rest endpoint handler will fetch the public_id and transformations off of a list of images.
 	 *
 	 * @param \WP_REST_Request $request The request.
@@ -417,11 +473,11 @@ class Gallery extends Settings_Component {
 	public function rest_cloudinary_image_data( \WP_REST_Request $request ) {
 		$request_body = json_decode( $request->get_body(), true );
 
-		if ( empty( $request_body['images'] ) ) {
-			return new \WP_Error( 400, 'The "images" key must be present in the request body.' );
+		if ( empty( $request_body['images'] ) || ! is_array( $request_body['images'] ) ) {
+			return new \WP_Error( 'cloudinary_invalid_images', 'The "images" key must be present in the request body, as an array.', array( 'status' => 400 ) );
 		}
 
-		$image_data = $this->get_image_data( $request_body['images'] );
+		$image_data = $this->get_image_data( $request_body['images'], true );
 
 		return new \WP_REST_Response( $image_data );
 	}
@@ -667,7 +723,7 @@ class Gallery extends Settings_Component {
 
 		// Can if front end and have the block.
 		if (
-			function_exists( 'has_block' ) && has_block( 'cloudinary/gallery' )
+			has_block( 'cloudinary/gallery' )
 			&&
 			! is_admin()
 		) {

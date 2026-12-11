@@ -113,6 +113,7 @@ class Sync implements Setup, Assets {
 		'version'             => '_cloudinary_version',
 		'raw_url'             => '_cloudinary_url',
 		'db_version'          => '_cloudinary_db_version',
+		'loop_errors_cleared' => '_cloudinary_delivery_loop_errors_cleared',
 		'debug'               => '_cloudinary_debug',
 	);
 
@@ -137,6 +138,59 @@ class Sync implements Setup, Assets {
 
 		// Register Settings.
 		add_filter( 'cloudinary_admin_pages', array( $this, 'settings' ) );
+
+		add_action( 'cloudinary_version_upgrade', array( $this, 'clear_delivery_loop_errors' ) );
+	}
+
+	/**
+	 * Get the sync error saved when a sync type keeps recursing without advancing.
+	 *
+	 * @param string $type The sync type that would not advance.
+	 *
+	 * @return string
+	 */
+	public static function get_loop_error_message( $type ) {
+		return sprintf(
+			/* translators: %s is the sync type that would not advance. */
+			__( 'Sync loop detected: the "%s" sync state could not be saved.', 'cloudinary' ),
+			$type
+		);
+	}
+
+	/**
+	 * Clear the sync loop errors that 3.3.9 flagged on the "delivery" sync type, so those attachments are retried.
+	 *
+	 * From 3.3.9, files without dimensions (PDF, SVG, documents, audio) got this error on upload, from a loop between
+	 * preparing their sync and getting their URL. Now that the loop is fixed, they can sync without anyone clearing the
+	 * error by hand. Only this exact error is cleared.
+	 *
+	 * Runs once, on the first upgrade to a version with the fix. The version upgraded from is then the last one without
+	 * it, so the errors are cleared when it is 3.3.9 or later, whatever release that is. Loops flagged after the fix,
+	 * which are genuine, stay visible.
+	 *
+	 * @param string $old_version The version upgrading from.
+	 *
+	 * @uses action:cloudinary_version_upgrade
+	 */
+	public function clear_delivery_loop_errors( $old_version ) {
+		if ( get_option( self::META_KEYS['loop_errors_cleared'] ) ) {
+			return;
+		}
+		update_option( self::META_KEYS['loop_errors_cleared'], true, false );
+
+		if ( version_compare( $old_version, '3.3.9', '<' ) ) {
+			return;
+		}
+
+		// The plugin ships no translations, so the message is in English. Clear the current locale's too, in case a
+		// site translates it.
+		$messages = array(
+			'Sync loop detected: the "delivery" sync state could not be saved.',
+			self::get_loop_error_message( 'delivery' ),
+		);
+		foreach ( array_unique( $messages ) as $message ) {
+			delete_metadata( 'post', 0, self::META_KEYS['sync_error'], $message, true );
+		}
 	}
 
 	/**
@@ -428,7 +482,7 @@ class Sync implements Setup, Assets {
 	public function generate_public_id( $attachment_id ) {
 
 		$cld_folder = $this->managers['media']->get_cloudinary_folder();
-		if ( function_exists( 'wp_get_original_image_path' ) && wp_attachment_is_image( $attachment_id ) ) {
+		if ( wp_attachment_is_image( $attachment_id ) ) {
 			$file = wp_get_original_image_path( $attachment_id );
 		} else {
 			$file = get_attached_file( $attachment_id );
@@ -947,15 +1001,7 @@ class Sync implements Setup, Assets {
 			 */
 			$limit = apply_filters( 'cloudinary_sync_type_retry_limit', 50, $type, $attachment_id );
 			if ( $depth[ $key ] > $limit ) {
-				update_post_meta(
-					$attachment_id,
-					self::META_KEYS['sync_error'],
-					sprintf(
-						/* translators: %s is the sync type that would not advance. */
-						__( 'Sync loop detected: the "%s" sync state could not be saved.', 'cloudinary' ),
-						$type
-					)
-				);
+				update_post_meta( $attachment_id, self::META_KEYS['sync_error'], self::get_loop_error_message( $type ) );
 
 				return null;
 			}

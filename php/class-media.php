@@ -475,10 +475,7 @@ class Media extends Settings_Component implements Setup {
 	public function get_attachment_file_size( $attachment_id ) {
 
 		$callback = 'get_attached_file';
-		if (
-			function_exists( 'wp_get_original_image_path' )
-			&& wp_attachment_is_image( $attachment_id )
-		) {
+		if ( wp_attachment_is_image( $attachment_id ) ) {
 			$callback = 'wp_get_original_image_path';
 		}
 
@@ -509,7 +506,7 @@ class Media extends Settings_Component implements Setup {
 	public function get_upload_file_path( $attachment_id ) {
 		/** This filter is documented in php/connect/class-api.php */
 		$use_original = apply_filters( 'cloudinary_use_original_image', true, $attachment_id );
-		if ( $use_original && function_exists( 'wp_get_original_image_path' ) && wp_attachment_is_image( $attachment_id ) ) {
+		if ( $use_original && wp_attachment_is_image( $attachment_id ) ) {
 			return wp_get_original_image_path( $attachment_id );
 		}
 
@@ -1788,14 +1785,17 @@ class Media extends Settings_Component implements Setup {
 		}
 
 		if ( ! $this->sync->is_synced( $attachment_id ) && ! defined( 'REST_REQUEST' ) ) {
+			// Preparing the sync can ask for this attachment's URL, e.g. the "delivery" sync type for a file without
+			// dimensions (PDF, audio, documents), and the attachment URL filter calls back into this method.
+			// Answer that nested call with the local URL instead of preparing the sync again, which would loop.
+			// The real ID replaces this placeholder below.
+			$cloudinary_ids[ $attachment_id ] = false;
+
 			$sync_type = $this->sync->maybe_prepare_sync( $attachment_id );
 			// Check sync type allows for continued rendering. i.e meta update, breakpoints etc, will still allow the URL to work,
 			// Where is type "file" will not since it's still being uploaded.
 			if ( $this->sync->is_required( $sync_type, $attachment_id ) ) {
-				// Cache ID to prevent multiple lookups.
-				$cloudinary_ids[ $attachment_id ] = false;
-
-				return false; // Return and render local URLs.
+				return false; // Return and render local URLs. The placeholder above stays cached, to prevent multiple lookups.
 			}
 		}
 
