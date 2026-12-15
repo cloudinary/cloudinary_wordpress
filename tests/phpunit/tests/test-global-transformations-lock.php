@@ -95,6 +95,34 @@ class Test_Global_Transformations_Lock extends WP_UnitTestCase {
 	}
 
 	/**
+	 * Saving a revision of a locked post doesn't change the post: post meta functions write the
+	 * meta of a revision to its parent.
+	 *
+	 * @return void
+	 */
+	public function test_locked_ordering_is_not_saved_from_revision() {
+		$post_id     = self::factory()->post->create();
+		$revision_id = wp_save_post_revision( $post_id );
+		if ( ! $revision_id ) {
+			wp_update_post(
+				array(
+					'ID'         => $post_id,
+					'post_title' => 'Changed',
+				)
+			);
+			$revision_id = wp_save_post_revision( $post_id );
+		}
+		$this->assertNotEmpty( $revision_id );
+		update_post_meta( $post_id, 'cloudinary_transformations_terms', array( 'category:1' ) );
+		$this->lock();
+
+		$this->global_transformations->save_taxonomy_ordering( $revision_id );
+
+		$this->assertSame( array( 'category:1' ), get_post_meta( $post_id, 'cloudinary_transformations_terms', true ) );
+		$this->assertSame( array( 'post', $post_id, 'post', Global_Transformations::get_terms_order_meta_keys() ), $this->lock_calls[0] );
+	}
+
+	/**
 	 * Locked term transformations are not saved, and the lock gets the term and its meta keys.
 	 *
 	 * @return void

@@ -221,6 +221,12 @@ class Global_Transformations {
 	 * @return array{url: string, language: string}|null
 	 */
 	protected function get_post_lock( $post_id, array $meta_keys ) {
+		// Post meta functions write the meta of a revision to its parent, so use the lock of the parent.
+		$parent_id = wp_is_post_revision( $post_id );
+		if ( $parent_id ) {
+			$post_id = $parent_id;
+		}
+
 		$post_type = get_post_type( $post_id );
 		if ( ! $post_type ) {
 			return null;
