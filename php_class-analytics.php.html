@@ -99,6 +99,8 @@ class Analytics {
 		add_action( 'admin_enqueue_scripts', array( $this, 'enqueue_script_data' ) );
 		add_action( 'admin_init', array( $this, 'maybe_send_smoke_event' ) );
 		add_action( 'admin_init', array( $this, 'maybe_send_pending_activation' ) );
+		add_action( 'admin_init', array( $this, 'maybe_send_feature_snapshot' ) );
+		add_action( 'admin_init', array( $this, 'maybe_mark_ever_connected' ) );
 		add_action( 'cloudinary_uploaded_asset', array( $this, 'maybe_first_api_consumption' ), 10, 2 );
 	}
 
@@ -110,33 +112,320 @@ class Analytics {
 	const FIRST_API_FLAG     = '_cloudinary_first_api_emitted';
 
 	/**
+	 * Option key marking that the site has connected to Cloudinary at least
+	 * once. Kept through disconnects and deactivation; removed by the
+	 * plugin's uninstall clean-up.
+	 */
+	const EVER_CONNECTED = '_cloudinary_ever_connected';
+
+	/**
+	 * Option key holding the plugin version last installed or activated, which
+	 * the next activation compares against. Unlike `db_version`, the schema
+	 * version, it follows downgrades too.
+	 */
+	const INSTALLED_VERSION = '_cloudinary_installed_version';
+
+	/**
+	 * Option key marking the feature-config snapshot as sent (per cloud_name).
+	 */
+	const FEATURE_SNAPSHOT_FLAG = '_cloudinary_feature_snapshot_emitted';
+
+	/**
+	 * Allowlist of feature settings whose values may be emitted, per settings
+	 * page, mapped to how each value is normalised before it leaves the site.
+	 *
+	 * Anything not listed here is never sent as a value. Free-text fields are
+	 * reduced to a presence boolean, since they can hold public IDs, overlay
+	 * text or URLs.
+	 *
+	 * - bool:       `on`/`off` toggle → true/false.
+	 * - int:        numeric field → int.
+	 * - enum:       select/radio → the value when it is one of the setting's
+	 *               own options, `other` when it isn't.
+	 * - css_length: free-text CSS length → the length, lowercased, or dropped
+	 *               when it is anything else.
+	 * - presence:   free text → whether it is non-empty.
+	 * - crops:      per-size crop map → number of sizes with a custom crop.
+	 * - derived:    not sent as stored; get_feature_snapshot() works the value
+	 *               out from other settings.
+	 */
+	const FEATURE_SETTINGS = array(
+		'image_settings' => array(
+			'image_delivery'     => 'bool',
+			'image_optimization' => 'bool',
+			'image_format'       => 'enum',
+			'image_quality'      => 'enum',
+			'image_freeform'     => 'presence',
+			'svg_support'        => 'bool',
+			'crop_sizes'         => 'crops',
+		),
+		'lazy_loading'   => array(
+			'use_lazy_load'    => 'bool',
+			'lazy_threshold'   => 'css_length',
+			'lazy_placeholder' => 'enum',
+			'lazy_animate'     => 'bool',
+			'dpr'              => 'enum',
+		),
+		'responsive'     => array(
+			'enable_breakpoints' => 'bool',
+			'pixel_step'         => 'int',
+			'breakpoints'        => 'derived',
+			'max_width'          => 'int',
+			'min_width'          => 'int',
+		),
+		'video_settings' => array(
+			'video_delivery'          => 'bool',
+			'video_player'            => 'enum',
+			'adaptive_streaming'      => 'bool',
+			'adaptive_streaming_mode' => 'enum',
+			'video_controls'          => 'bool',
+			'video_loop'              => 'bool',
+			'video_autoplay_mode'     => 'enum',
+			'video_optimization'      => 'bool',
+			'video_format'            => 'enum',
+			'video_quality'           => 'enum',
+			'video_freeform'          => 'presence',
+		),
+	);
+
+	/**
+	 * Normalises a feature setting value for emission.
+	 *
+	 * @param string $page  The settings page slug the setting belongs to.
+	 * @param string $key   The setting slug.
+	 * @param mixed  $value The raw setting value.
+	 *
+	 * @return bool|int|string|null The normalised value, or null when the
+	 *                              setting is not allowlisted for that page or
+	 *                              its value is missing or unusable.
+	 */
+	public function normalize_feature_value( $page, $key, $value ) {
+		if ( ! isset( self::FEATURE_SETTINGS[ $page ][ $key ] ) || null === $value ) {
+			return null;
+		}
+
+		switch ( self::FEATURE_SETTINGS[ $page ][ $key ] ) {
+			case 'bool':
+				return 'on' === $value || true === $value;
+			case 'int':
+				return is_numeric( $value ) ? (int) $value : null;
+			case 'css_length':
+				$value = is_string( $value ) ? trim( $value ) : '';
+
+				$value = strtolower( $value );
+
+				return preg_match( '/^\d+(\.\d+)?(px|%|r?em|vh|vw)?$/', $value ) ? $value : null;
+			case 'presence':
+				return is_string( $value ) &amp;&amp; '' !== trim( $value );
+			case 'crops':
+				// Each size maps to '' (default crop), '--' (crop disabled) or
+				// a custom transformation string.
+				if ( ! is_array( $value ) ) {
+					return 0;
+				}
+
+				return count(
+					array_filter(
+						$value,
+						static function ( $crop ) {
+							return is_string( $crop ) &amp;&amp; '' !== trim( $crop ) &amp;&amp; '--' !== $crop;
+						}
+					)
+				);
+			case 'enum':
+				// Select and radio values are only sanitised as text, and
+				// filters can return anything, so only known options are sent.
+				if ( ! is_scalar( $value ) ) {
+					return null;
+				}
+				$options = $this->plugin->settings->get_setting( $key )->get_param( 'options' );
+
+				return is_array( $options ) &amp;&amp; array_key_exists( (string) $value, $options ) ? (string) $value : 'other';
+			default:
+				return null;
+		}
+	}
+
+	/**
+	 * Emits the one-time `feature_config_snapshot` adoption baseline.
+	 *
+	 * Captures the full state of the delivery features, including those left
+	 * at their defaults, for sites that never save their settings. Sent on the
+	 * first admin page load by an administrator once the site is connected,
+	 * then again whenever the connected cloud_name changes (only the last one
+	 * is kept, so switching A → B → A sends three). That covers wizard
+	 * setups, sites connected through the `CLOUDINARY_CONNECTION_STRING`
+	 * constant, existing installs upgrading to this version, and account
+	 * switches.
+	 *
+	 * The `trigger` param tells the two cases apart:
+	 *
+	 * - `setup`:   the site was installed, or seen unconnected, by a version
+	 *              that sends the snapshot, then connected (or switched
+	 *              account). The flag holds an empty string until then.
+	 * - `upgrade`: the site was already connected the first time a version
+	 *              that sends the snapshot ran, so the flag was never set.
+	 *
+	 * A site connected through the constant before any admin page loads is
+	 * only recognised as a setup on a fresh install. Subsites of a network
+	 * activation report `upgrade` instead. So can a site whose
+	 * unconnected admin load writes the "not set up" marker while another
+	 * admin load, already connected, is claiming the send: that request
+	 * cached the flag as missing, so its add_option() overwrites the marker.
+	 *
+	 * @return void
+	 */
+	public function maybe_send_feature_snapshot() {
+		// `admin_init` also runs for admin-ajax requests, including logged-out
+		// ones, and for non-admin users visiting their profile.
+		if ( wp_doing_ajax() || ! Utils::user_can( 'analytics', 'manage_options' ) ) {
+			return;
+		}
+
+		// Autoloaded, so once the flag is stored this check costs no query.
+		// It isn't stored while a connected site has analytics disabled, so
+		// the snapshot is still sent with the right trigger once they are
+		// enabled: each admin load then runs one option query.
+		$sent = get_option( self::FEATURE_SNAPSHOT_FLAG );
+
+		$connect = $this->plugin->get_component( 'connect' );
+		$cloud   = $connect &amp;&amp; $connect->is_connected() ? (string) $connect->get_cloud_name() : '';
+		if ( '' === $cloud ) {
+			if ( false === $sent ) {
+				// Remembers the site as not yet set up, so connecting it later
+				// counts as a setup rather than an upgrade.
+				add_option( self::FEATURE_SNAPSHOT_FLAG, '', '', true );
+			}
+			return;
+		}
+
+		if ( $sent === $cloud || ! $this->is_enabled() ) {
+			return;
+		}
+
+		// Only one of several concurrent requests sends: add_option() upserts
+		// and update_option() updates, and a request writing the same cloud
+		// name as an earlier one changes no row, so it gets false back.
+		$claimed = false === $sent
+			? add_option( self::FEATURE_SNAPSHOT_FLAG, $cloud, '', true )
+			: update_option( self::FEATURE_SNAPSHOT_FLAG, $cloud, true );
+		if ( ! $claimed ) {
+			return;
+		}
+
+		$params            = $this->get_feature_snapshot();
+		$params['trigger'] = false === $sent ? 'upgrade' : 'setup';
+
+		$this->track( 'feature_config_snapshot', 'features', null, $params );
+	}
+
+	/**
+	 * Reads the current, normalised value of every allowlisted feature setting.
+	 *
+	 * @return array
+	 */
+	public function get_feature_snapshot() {
+		$snapshot = array();
+		foreach ( self::FEATURE_SETTINGS as $page => $settings ) {
+			foreach ( array_keys( $settings ) as $key ) {
+				$value = $this->normalize_feature_value( $page, $key, $this->plugin->settings->get_value( $key ) );
+				if ( null !== $value ) {
+					$snapshot[ $key ] = $value;
+				}
+			}
+		}
+
+		// "Max images" is only ever what the settings page derives from the
+		// other responsive fields, and is stored only once that page is saved.
+		$snapshot['breakpoints'] = $this->get_breakpoint_count();
+
+		return $snapshot;
+	}
+
+	/**
+	 * Counts the responsive image widths, as the settings page shows them in
+	 * "Max images" (see `breakpoints-preview.js`): from the max width down to
+	 * the min width, one image per breakpoint distance.
+	 *
+	 * @return int
+	 */
+	public function get_breakpoint_count() {
+		$settings = $this->plugin->settings;
+		$max      = (int) $settings->get_value( 'max_width' );
+		$min      = (int) $settings->get_value( 'min_width' );
+		$step     = (int) $settings->get_value( 'pixel_step' );
+
+		// The same fallbacks as the settings page.
+		if ( $max &lt; 1 ) {
+			$max = (int) $this->plugin->get_component( 'media' )->default_max_width();
+		}
+		if ( $min &lt; 1 ) {
+			$min = 100;
+		}
+		if ( $step &lt; 1 ) {
+			$step = 50;
+		}
+
+		return $max &lt; $min ? 1 : 1 + (int) floor( ( $max - $min ) / $step );
+	}
+
+	/**
 	 * Records the activation type on plugin activation (funnel step 1).
 	 *
-	 * Runs from the activation hook (`Utils::install`). Detects fresh install /
-	 * reactivation / upgrade / downgrade from the persisted install marker
-	 * (`db_version`) vs. the current version, then stashes a transient that the
-	 * next admin load turns into a `plugin_activated` event — by which point the
-	 * full mandatory params and `session_id` are available.
+	 * Runs from `Utils::install`, which both the activation hook and the
+	 * `cloudinary_version_upgrade` action call: the latter is how a normal
+	 * update, which doesn't fire the activation hook, is reported as an
+	 * upgrade. Detects the activation type, then stashes a transient that the
+	 * next admin load turns into a `plugin_activated` event — by which point
+	 * the full mandatory params and `session_id` are available.
+	 *
+	 * The type compares the current version against the one last recorded
+	 * here, or, on sites that haven't recorded one yet, `db_version`:
+	 *
+	 * - `upgrade` / `downgrade`: the recorded version is older / newer.
+	 * - `reactivation`: same version, and the site has connected to
+	 *   Cloudinary before.
+	 * - `fresh_install`: anything else. The recorded version survives
+	 *   deactivation and deleting the plugin from the Plugins screen, so a
+	 *   site that never connected is a new user even when it has one.
+	 *
+	 * On a network activation the hook runs once, for the main site, so the
+	 * type reflects the main site only.
 	 *
 	 * @return void
 	 */
 	public static function stash_activation() {
 		try {
-			$current    = get_plugin_instance()->version;
-			$db_version = get_option( Sync::META_KEYS['db_version'] );
+			$current        = get_plugin_instance()->version;
+			$installed      = get_option( self::INSTALLED_VERSION );
+			$ever_connected = self::has_ever_connected();
 
-			if ( empty( $db_version ) ) {
+			if ( empty( $installed ) ) {
+				// Sites from before the version was recorded here.
+				$installed = get_option( Sync::META_KEYS['db_version'] );
+			}
+
+			if ( empty( $installed ) ) {
 				$type     = 'fresh_install';
 				$previous = null;
-			} elseif ( version_compare( $db_version, $current, '&lt;' ) ) {
+			} elseif ( version_compare( $installed, $current, '&lt;' ) ) {
 				$type     = 'upgrade';
-				$previous = $db_version;
-			} elseif ( version_compare( $db_version, $current, '>' ) ) {
+				$previous = $installed;
+			} elseif ( version_compare( $installed, $current, '>' ) ) {
 				$type     = 'downgrade';
-				$previous = $db_version;
-			} else {
+				$previous = $installed;
+			} elseif ( $ever_connected ) {
 				$type     = 'reactivation';
-				$previous = $db_version;
+				$previous = $installed;
+			} else {
+				$type     = 'fresh_install';
+				$previous = null;
+			}
+
+			if ( 'fresh_install' === $type ) {
+				// A fresh install's first feature snapshot is a setup, even
+				// when it is connected through the constant from the start.
+				add_option( self::FEATURE_SNAPSHOT_FLAG, '', '', true );
 			}
 
 			$days_since_last_active = null;
@@ -154,13 +443,62 @@ class Analytics {
 					'previous_version'       => $previous,
 					'new_version'            => $current,
 					'days_since_last_active' => $days_since_last_active,
+					'ever_connected'         => $ever_connected,
 				),
 				HOUR_IN_SECONDS
 			);
+
+			// Only read on the next activation.
+			update_option( self::INSTALLED_VERSION, $current, false );
 		} catch ( \Throwable $e ) {
 			// Fail silent: activation must never break.
 			return;
 		}
+	}
+
+	/**
+	 * Whether the site has connected to Cloudinary at least once.
+	 *
+	 * Runs from the activation hook, before the components are set up, so it
+	 * only reads options and constants. Besides the marker, it accepts the
+	 * signs a site that connected before the marker existed can leave, and
+	 * which survive a disconnect where noted:
+	 *
+	 * - a stored connection signature (removed on disconnect);
+	 * - the cloud name the feature snapshot or first upload was sent for
+	 *   (kept on disconnect);
+	 * - the `CLOUDINARY_CONNECTION_STRING` constant, whose connection is
+	 *   never stored.
+	 *
+	 * @return bool
+	 */
+	public static function has_ever_connected() {
+		return (bool) get_option( self::EVER_CONNECTED )
+			|| defined( 'CLOUDINARY_CONNECTION_STRING' )
+			|| (bool) get_option( Connect::META_KEYS['signature'] )
+			|| (bool) get_option( self::FEATURE_SNAPSHOT_FLAG )
+			|| (bool) get_option( self::FIRST_API_FLAG );
+	}
+
+	/**
+	 * Records that the site has connected to Cloudinary, so that a later
+	 * reactivation is told apart from a new user's install.
+	 *
+	 * Runs on every admin load, independently of the analytics switch, since
+	 * nothing leaves the site. The connection state is already in memory and
+	 * the marker is autoloaded once stored, so this costs at most one query,
+	 * once per site: on the first connected load, while the marker is
+	 * missing.
+	 *
+	 * @return void
+	 */
+	public function maybe_mark_ever_connected() {
+		$connect = $this->plugin->get_component( 'connect' );
+		if ( ! $connect || ! $connect->is_connected() || get_option( self::EVER_CONNECTED ) ) {
+			return;
+		}
+
+		add_option( self::EVER_CONNECTED, 1, '', true );
 	}
 
 	/**
@@ -196,6 +534,9 @@ class Analytics {
 		}
 		if ( isset( $pending['days_since_last_active'] ) ) {
 			$params['days_since_last_active'] = $pending['days_since_last_active'];
+		}
+		if ( isset( $pending['ever_connected'] ) ) {
+			$params['ever_connected'] = (bool) $pending['ever_connected'];
 		}
 
 		$this->track( 'plugin_activated', 'activation_funnel', 1, $params );
@@ -535,7 +876,7 @@ class Analytics {
 </div>
 
 <nav>
-	<h2><a href="index.html">Home</a></h2><h3>Actions</h3><ul><li><a href="cloudinary_connected.html">cloudinary_connected</a></li><li><a href="cloudinary_delete_asset.html">cloudinary_delete_asset</a></li><li><a href="cloudinary_download_asset.html">cloudinary_download_asset</a></li><li><a href="cloudinary_enable_crop_and_gravity_control.html">cloudinary_enable_crop_and_gravity_control</a></li><li><a href="cloudinary_flush_cache.html">cloudinary_flush_cache</a></li><li><a href="cloudinary_init_delivery.html">cloudinary_init_delivery</a></li><li><a href="cloudinary_init_settings.html">cloudinary_init_settings</a></li><li><a href="cloudinary_is_%257B$class_name%257D_active.html">cloudinary_is_{$class_name}_active</a></li><li><a href="cloudinary_lazy_load_bypass.html">cloudinary_lazy_load_bypass</a></li><li><a href="cloudinary_lazy_load_bypass_formats.html">cloudinary_lazy_load_bypass_formats</a></li><li><a href="cloudinary_media_filters.html">cloudinary_media_filters</a></li><li><a href="cloudinary_ready.html">cloudinary_ready</a></li><li><a href="cloudinary_register_extensions.html">cloudinary_register_extensions</a></li><li><a href="cloudinary_registered_sizes.html">cloudinary_registered_sizes</a></li><li><a href="cloudinary_responsive_images_bypass_formats.html">cloudinary_responsive_images_bypass_formats</a></li><li><a href="cloudinary_setting_get_value.html">cloudinary_setting_get_value</a></li><li><a href="cloudinary_string_replace.html">cloudinary_string_replace</a></li><li><a href="cloudinary_tag_skip_classes.html">cloudinary_tag_skip_classes</a></li><li><a href="cloudinary_unset_attributes.html">cloudinary_unset_attributes</a></li><li><a href="cloudinary_unsync_asset.html">cloudinary_unsync_asset</a></li><li><a href="cloudinary_upgrade_asset.html">cloudinary_upgrade_asset</a></li><li><a href="cloudinary_upload_args.html">cloudinary_upload_args</a></li><li><a href="cloudinary_uploaded_asset.html">cloudinary_uploaded_asset</a></li></ul><h3>Filters</h3><ul><li><a href="cloudinary_allow_glb_upload.html">cloudinary_allow_glb_upload</a></li><li><a href="cloudinary_allowed_extensions.html">cloudinary_allowed_extensions</a></li><li><a href="cloudinary_allowed_svg_tags.html">cloudinary_allowed_svg_tags</a></li><li><a href="cloudinary_analytics_enabled.html">cloudinary_analytics_enabled</a></li><li><a href="cloudinary_analytics_smoke_test.html">cloudinary_analytics_smoke_test</a></li><li><a href="cloudinary_apply_breakpoints.html">cloudinary_apply_breakpoints</a></li><li><a href="cloudinary_asset_payload.html">cloudinary_asset_payload</a></li><li><a href="cloudinary_asset_state.html">cloudinary_asset_state</a></li><li><a href="cloudinary_autosync_threads.html">cloudinary_autosync_threads</a></li><li><a href="cloudinary_build_queue_query.html">cloudinary_build_queue_query</a></li><li><a href="cloudinary_bypass_cache.html">cloudinary_bypass_cache</a></li><li><a href="cloudinary_bypass_seo_url.html">cloudinary_bypass_seo_url</a></li><li><a href="cloudinary_can_sync_asset.html">cloudinary_can_sync_asset</a></li><li><a href="cloudinary_content_url.html">cloudinary_content_url</a></li><li><a href="cloudinary_contextualized_post_id.html">cloudinary_contextualized_post_id</a></li><li><a href="cloudinary_current_post_id.html">cloudinary_current_post_id</a></li><li><a href="cloudinary_delivery_get_id.html">cloudinary_delivery_get_id</a></li><li><a href="cloudinary_delivery_searchable_url.html">cloudinary_delivery_searchable_url</a></li><li><a href="cloudinary_dns_prefetch_types.html">cloudinary_dns_prefetch_types</a></li><li><a href="cloudinary_edit_asset_permalink.html">cloudinary_edit_asset_permalink</a></li><li><a href="cloudinary_elementor_replace_background_images_in_css.html">cloudinary_elementor_replace_background_images_in_css</a></li><li><a href="cloudinary_filter_unknown_urls.html">cloudinary_filter_unknown_urls</a></li><li><a href="cloudinary_get_signature.html">cloudinary_get_signature</a></li><li><a href="cloudinary_home_url.html">cloudinary_home_url</a></li><li><a href="cloudinary_ignored_class_keywords.html">cloudinary_ignored_class_keywords</a></li><li><a href="cloudinary_ignored_data_keywords.html">cloudinary_ignored_data_keywords</a></li><li><a href="cloudinary_is_content_dir.html">cloudinary_is_content_dir</a></li><li><a href="cloudinary_is_deliverable.html">cloudinary_is_deliverable</a></li><li><a href="cloudinary_is_media.html">cloudinary_is_media</a></li><li><a href="cloudinary_is_uploadable_media.html">cloudinary_is_uploadable_media</a></li><li><a href="cloudinary_lazy_load_bypass_classes.html">cloudinary_lazy_load_bypass_classes</a></li><li><a href="cloudinary_local_url.html">cloudinary_local_url</a></li><li><a href="cloudinary_max_files_import.html">cloudinary_max_files_import</a></li><li><a href="cloudinary_media_context.html">cloudinary_media_context</a></li><li><a href="cloudinary_media_context_query.html">cloudinary_media_context_query</a></li><li><a href="cloudinary_media_context_things.html">cloudinary_media_context_things</a></li><li><a href="cloudinary_meta_boxes.html">cloudinary_meta_boxes</a></li><li><a href="cloudinary_migrate_legacy_meta.html">cloudinary_migrate_legacy_meta</a></li><li><a href="cloudinary_on_demand_sync_limit.html">cloudinary_on_demand_sync_limit</a></li><li><a href="cloudinary_parse_element.html">cloudinary_parse_element</a></li><li><a href="cloudinary_plugin_asset_cache_filters.html">cloudinary_plugin_asset_cache_filters</a></li><li><a href="cloudinary_plugin_asset_cache_inline_types.html">cloudinary_plugin_asset_cache_inline_types</a></li><li><a href="cloudinary_queue_threads.html">cloudinary_queue_threads</a></li><li><a href="cloudinary_raw_url.html">cloudinary_raw_url</a></li><li><a href="cloudinary_rest_url.html">cloudinary_rest_url</a></li><li><a href="cloudinary_seo_public_id.html">cloudinary_seo_public_id</a></li><li><a href="cloudinary_set_usable_asset.html">cloudinary_set_usable_asset</a></li><li><a href="cloudinary_settings_save_setting.html">cloudinary_settings_save_setting</a></li><li><a href="cloudinary_site_url.html">cloudinary_site_url</a></li><li><a href="cloudinary_skip_parse_element.html">cloudinary_skip_parse_element</a></li><li><a href="cloudinary_skip_responsive_breakpoints.html">cloudinary_skip_responsive_breakpoints</a></li><li><a href="cloudinary_sync_base.html">cloudinary_sync_base</a></li><li><a href="cloudinary_sync_base_struct.html">cloudinary_sync_base_struct</a></li><li><a href="cloudinary_sync_loop_strikes.html">cloudinary_sync_loop_strikes</a></li><li><a href="cloudinary_sync_type_retry_limit.html">cloudinary_sync_type_retry_limit</a></li><li><a href="cloudinary_task_capability.html">cloudinary_task_capability</a></li><li><a href="cloudinary_task_capability_%257Btask%257D.html">cloudinary_task_capability_{task}</a></li><li><a href="cloudinary_thread_queue_details_query.html">cloudinary_thread_queue_details_query</a></li><li><a href="cloudinary_upgrade_sequence.html">cloudinary_upgrade_sequence</a></li><li><a href="cloudinary_upload_eager_formats.html">cloudinary_upload_eager_formats</a></li><li><a href="cloudinary_use_original_image.html">cloudinary_use_original_image</a></li><li><a href="intermediate_image_sizes_advanced.html">intermediate_image_sizes_advanced</a></li></ul>
+	<h2><a href="index.html">Home</a></h2><h3>Actions</h3><ul><li><a href="cloudinary_connected.html">cloudinary_connected</a></li><li><a href="cloudinary_delete_asset.html">cloudinary_delete_asset</a></li><li><a href="cloudinary_download_asset.html">cloudinary_download_asset</a></li><li><a href="cloudinary_enable_crop_and_gravity_control.html">cloudinary_enable_crop_and_gravity_control</a></li><li><a href="cloudinary_flush_cache.html">cloudinary_flush_cache</a></li><li><a href="cloudinary_init_delivery.html">cloudinary_init_delivery</a></li><li><a href="cloudinary_init_settings.html">cloudinary_init_settings</a></li><li><a href="cloudinary_is_%257B$class_name%257D_active.html">cloudinary_is_{$class_name}_active</a></li><li><a href="cloudinary_lazy_load_bypass.html">cloudinary_lazy_load_bypass</a></li><li><a href="cloudinary_lazy_load_bypass_formats.html">cloudinary_lazy_load_bypass_formats</a></li><li><a href="cloudinary_media_filters.html">cloudinary_media_filters</a></li><li><a href="cloudinary_ready.html">cloudinary_ready</a></li><li><a href="cloudinary_register_extensions.html">cloudinary_register_extensions</a></li><li><a href="cloudinary_registered_sizes.html">cloudinary_registered_sizes</a></li><li><a href="cloudinary_responsive_images_bypass_formats.html">cloudinary_responsive_images_bypass_formats</a></li><li><a href="cloudinary_setting_get_value.html">cloudinary_setting_get_value</a></li><li><a href="cloudinary_string_replace.html">cloudinary_string_replace</a></li><li><a href="cloudinary_tag_skip_classes.html">cloudinary_tag_skip_classes</a></li><li><a href="cloudinary_unset_attributes.html">cloudinary_unset_attributes</a></li><li><a href="cloudinary_unsync_asset.html">cloudinary_unsync_asset</a></li><li><a href="cloudinary_upgrade_asset.html">cloudinary_upgrade_asset</a></li><li><a href="cloudinary_upload_args.html">cloudinary_upload_args</a></li><li><a href="cloudinary_uploaded_asset.html">cloudinary_uploaded_asset</a></li><li><a href="cloudinary_version_upgrade.html">cloudinary_version_upgrade</a></li></ul><h3>Filters</h3><ul><li><a href="cloudinary_allow_glb_upload.html">cloudinary_allow_glb_upload</a></li><li><a href="cloudinary_allowed_extensions.html">cloudinary_allowed_extensions</a></li><li><a href="cloudinary_allowed_svg_tags.html">cloudinary_allowed_svg_tags</a></li><li><a href="cloudinary_analytics_enabled.html">cloudinary_analytics_enabled</a></li><li><a href="cloudinary_analytics_smoke_test.html">cloudinary_analytics_smoke_test</a></li><li><a href="cloudinary_apply_breakpoints.html">cloudinary_apply_breakpoints</a></li><li><a href="cloudinary_asset_payload.html">cloudinary_asset_payload</a></li><li><a href="cloudinary_asset_state.html">cloudinary_asset_state</a></li><li><a href="cloudinary_autosync_threads.html">cloudinary_autosync_threads</a></li><li><a href="cloudinary_build_queue_query.html">cloudinary_build_queue_query</a></li><li><a href="cloudinary_bypass_cache.html">cloudinary_bypass_cache</a></li><li><a href="cloudinary_bypass_seo_url.html">cloudinary_bypass_seo_url</a></li><li><a href="cloudinary_can_sync_asset.html">cloudinary_can_sync_asset</a></li><li><a href="cloudinary_content_url.html">cloudinary_content_url</a></li><li><a href="cloudinary_contextualized_post_id.html">cloudinary_contextualized_post_id</a></li><li><a href="cloudinary_contextualized_term.html">cloudinary_contextualized_term</a></li><li><a href="cloudinary_current_post_id.html">cloudinary_current_post_id</a></li><li><a href="cloudinary_delivery_get_id.html">cloudinary_delivery_get_id</a></li><li><a href="cloudinary_delivery_searchable_url.html">cloudinary_delivery_searchable_url</a></li><li><a href="cloudinary_dns_prefetch_types.html">cloudinary_dns_prefetch_types</a></li><li><a href="cloudinary_edit_asset_permalink.html">cloudinary_edit_asset_permalink</a></li><li><a href="cloudinary_elementor_replace_background_images_in_css.html">cloudinary_elementor_replace_background_images_in_css</a></li><li><a href="cloudinary_filter_unknown_urls.html">cloudinary_filter_unknown_urls</a></li><li><a href="cloudinary_get_signature.html">cloudinary_get_signature</a></li><li><a href="cloudinary_home_url.html">cloudinary_home_url</a></li><li><a href="cloudinary_ignored_class_keywords.html">cloudinary_ignored_class_keywords</a></li><li><a href="cloudinary_ignored_data_keywords.html">cloudinary_ignored_data_keywords</a></li><li><a href="cloudinary_is_content_dir.html">cloudinary_is_content_dir</a></li><li><a href="cloudinary_is_deliverable.html">cloudinary_is_deliverable</a></li><li><a href="cloudinary_is_media.html">cloudinary_is_media</a></li><li><a href="cloudinary_is_uploadable_media.html">cloudinary_is_uploadable_media</a></li><li><a href="cloudinary_lazy_load_bypass_classes.html">cloudinary_lazy_load_bypass_classes</a></li><li><a href="cloudinary_lazy_load_in_initial_viewport.html">cloudinary_lazy_load_in_initial_viewport</a></li><li><a href="cloudinary_local_url.html">cloudinary_local_url</a></li><li><a href="cloudinary_max_files_import.html">cloudinary_max_files_import</a></li><li><a href="cloudinary_media_context.html">cloudinary_media_context</a></li><li><a href="cloudinary_media_context_query.html">cloudinary_media_context_query</a></li><li><a href="cloudinary_media_context_things.html">cloudinary_media_context_things</a></li><li><a href="cloudinary_meta_boxes.html">cloudinary_meta_boxes</a></li><li><a href="cloudinary_migrate_legacy_meta.html">cloudinary_migrate_legacy_meta</a></li><li><a href="cloudinary_on_demand_sync_limit.html">cloudinary_on_demand_sync_limit</a></li><li><a href="cloudinary_parse_element.html">cloudinary_parse_element</a></li><li><a href="cloudinary_plugin_asset_cache_filters.html">cloudinary_plugin_asset_cache_filters</a></li><li><a href="cloudinary_plugin_asset_cache_inline_types.html">cloudinary_plugin_asset_cache_inline_types</a></li><li><a href="cloudinary_queue_threads.html">cloudinary_queue_threads</a></li><li><a href="cloudinary_raw_url.html">cloudinary_raw_url</a></li><li><a href="cloudinary_rest_url.html">cloudinary_rest_url</a></li><li><a href="cloudinary_seo_public_id.html">cloudinary_seo_public_id</a></li><li><a href="cloudinary_set_usable_asset.html">cloudinary_set_usable_asset</a></li><li><a href="cloudinary_settings_save_setting.html">cloudinary_settings_save_setting</a></li><li><a href="cloudinary_site_url.html">cloudinary_site_url</a></li><li><a href="cloudinary_skip_parse_element.html">cloudinary_skip_parse_element</a></li><li><a href="cloudinary_skip_responsive_breakpoints.html">cloudinary_skip_responsive_breakpoints</a></li><li><a href="cloudinary_sync_base.html">cloudinary_sync_base</a></li><li><a href="cloudinary_sync_base_struct.html">cloudinary_sync_base_struct</a></li><li><a href="cloudinary_sync_loop_strikes.html">cloudinary_sync_loop_strikes</a></li><li><a href="cloudinary_sync_type_retry_limit.html">cloudinary_sync_type_retry_limit</a></li><li><a href="cloudinary_task_capability.html">cloudinary_task_capability</a></li><li><a href="cloudinary_task_capability_%257Btask%257D.html">cloudinary_task_capability_{task}</a></li><li><a href="cloudinary_thread_queue_details_query.html">cloudinary_thread_queue_details_query</a></li><li><a href="cloudinary_upgrade_sequence.html">cloudinary_upgrade_sequence</a></li><li><a href="cloudinary_upload_eager_formats.html">cloudinary_upload_eager_formats</a></li><li><a href="cloudinary_use_original_image.html">cloudinary_use_original_image</a></li><li><a href="intermediate_image_sizes_advanced.html">intermediate_image_sizes_advanced</a></li></ul>
 </nav>
 
 <br class="clear">

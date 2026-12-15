@@ -217,16 +217,14 @@ class Gallery extends Settings_Component {
 			return;
 		}
 
-		wp_enqueue_script(
-			self::GALLERY_LIBRARY_HANDLE,
-			CLOUDINARY_ENDPOINTS_GALLERY,
-			array(),
-			$this->plugin->version,
-			true
-		);
+		$this->enqueue_library_script();
 
-		$json_config = wp_json_encode( $this->get_config() );
-		wp_add_inline_script( self::GALLERY_LIBRARY_HANDLE, "var CLD_GALLERY_CONFIG = {$json_config};" );
+		// Add the config once, even if the library was already enqueued
+		// without it (e.g. for the editor canvas on `enqueue_block_assets`).
+		if ( ! $this->has_inline_config() ) {
+			$json_config = wp_json_encode( $this->get_config() );
+			wp_add_inline_script( self::GALLERY_LIBRARY_HANDLE, "var CLD_GALLERY_CONFIG = {$json_config};" );
+		}
 
 		wp_enqueue_script(
 			'cloudinary-gallery-init',
@@ -235,6 +233,53 @@ class Gallery extends Settings_Component {
 			$this->plugin->version,
 			true
 		);
+	}
+
+	/**
+	 * Enqueue the Product Gallery library script.
+	 */
+	private function enqueue_library_script() {
+		wp_enqueue_script(
+			self::GALLERY_LIBRARY_HANDLE,
+			CLOUDINARY_ENDPOINTS_GALLERY,
+			array(),
+			$this->plugin->version,
+			true
+		);
+	}
+
+	/**
+	 * Check whether the gallery config has been added to the library script.
+	 *
+	 * @return bool
+	 */
+	private function has_inline_config() {
+		$inline = wp_scripts()->get_data( self::GALLERY_LIBRARY_HANDLE, 'after' );
+
+		return is_array( $inline ) &amp;&amp; false !== strpos( implode( '', $inline ), 'var CLD_GALLERY_CONFIG' );
+	}
+
+	/**
+	 * Get the delivery settings of the connected account for rendering galleries.
+	 *
+	 * Used both on the front end and for the block editor preview, so that
+	 * both render with the same cloud name and custom domain settings.
+	 *
+	 * @return array
+	 */
+	protected function get_delivery_config() {
+		$config = array(
+			'cloudName' => $this->plugin->components['connect']->get_cloud_name(),
+		);
+
+		$credentials = $this->plugin->components['connect']->get_credentials();
+
+		if ( ! empty( $credentials['cname'] ) ) {
+			$config['secureDistribution'] = $credentials['cname'];
+			$config['privateCdn']         = true;
+		}
+
+		return $config;
 	}
 
 	/**
@@ -319,10 +364,13 @@ class Gallery extends Settings_Component {
 		);
 
 		wp_add_inline_script( 'cloudinary-gallery-block-js', 'var CLD_REST_ENDPOINT = "/' . REST_API::BASE . '";', 'before' );
+
+		$delivery_config = wp_json_encode( $this->get_delivery_config() );
+		wp_add_inline_script( 'cloudinary-gallery-block-js', "var CLD_GALLERY_DELIVERY = {$delivery_config};", 'before' );
 	}
 
 	/**
-	 * Enqueue the gallery block editor styles.
+	 * Enqueue the gallery block editor styles and the gallery library for the editor canvas.
 	 *
 	 * Registered on `enqueue_block_assets` so the styles are injected into the
 	 * iframed block editor correctly. As of WordPress 7.1 the post editor is
@@ -332,6 +380,15 @@ class Gallery extends Settings_Component {
 	public function block_editor_styles() {
 		if ( ! is_admin() ) {
 			return;
+		}
+
+		// The gallery block preview is rendered inside the editor canvas, which
+		// is an iframe in the iframed block editor. The Product Gallery library
+		// must be loaded in that document too, since the widget looks up its
+		// container in its own document and validates its config against its
+		// own frame's globals.
+		if ( $this->maybe_enqueue_scripts() ) {
+			$this->enqueue_library_script();
 		}
 
 		wp_enqueue_style(
@@ -345,15 +402,25 @@ class Gallery extends Settings_Component {
 	/**
 	 * Fetches image public id and transformations.
 	 *
-	 * @param array|int[]|array[] $images An array of image IDs or a multi-dimensional array with url and id keys.
+	 * With access checks, for images the current user picked in the block editor, images that are not image
+	 * attachments, or that the user can't access, are skipped, and unsynced images are only uploaded if the
+	 * user can upload files. Without them, for images the site itself delivers (e.g. on WooCommerce product
+	 * pages, for any visitor), every image is used and unsynced ones are uploaded on demand.
+	 *
+	 * @param array|int[]|array[] $images       An array of image IDs or a multi-dimensional array with url and id keys.
+	 * @param bool                $check_access Whether to check the current user's access to each image.
 	 *
 	 * @return array
 	 */
-	public function get_image_data( array $images ) {
+	public function get_image_data( array $images, $check_access = false ) {
 		$image_data = array();
 
 		foreach ( $images as $index => $image ) {
-			$image_id = is_int( $image ) ? $image : $image['id'];
+			$image_id = $this->get_image_id( $image );
+
+			if ( ! $image_id || ( $check_access &amp;&amp; ! $this->can_access_image( $image_id ) ) ) {
+				continue;
+			}
 
 			$transformations = null;
 			$data            = array();
@@ -363,6 +430,11 @@ class Gallery extends Settings_Component {
 
 			// Fetch the public id by either syncing NOW or getting the current public id.
 			if ( ! $this->media->has_public_id( $image_id ) ) {
+				// Syncing uploads the asset to Cloudinary, so it requires the capability to upload files.
+				if ( $check_access &amp;&amp; ! current_user_can( 'upload_files' ) ) {
+					continue;
+				}
+
 				$res = $this->media->sync->managers['upload']->upload_asset( $image_id );
 
 				if ( is_wp_error( $res ) ) {
@@ -385,6 +457,47 @@ class Gallery extends Settings_Component {
 	}
 
 	/**
+	 * Get the image ID from an image passed to get_image_data().
+	 *
+	 * @param mixed $image An image ID, or an array with an id key.
+	 *
+	 * @return int The image ID, or 0 if it's not a positive integer.
+	 */
+	protected function get_image_id( $image ) {
+		if ( is_array( $image ) ) {
+			$image = isset( $image['id'] ) ? $image['id'] : 0;
+		}
+
+		// Only integers and integer strings: filter_var() would also accept booleans.
+		if ( ! is_int( $image ) &amp;&amp; ! is_string( $image ) ) {
+			return 0;
+		}
+
+		return (int) filter_var( $image, FILTER_VALIDATE_INT, array( 'options' => array( 'min_range' => 1 ) ) );
+	}
+
+	/**
+	 * Check if the current user can access an image in the gallery block.
+	 *
+	 * The image must be an image attachment, which is all the block accepts. The `image/` prefix also
+	 * covers 3D models (Gallery::GALLERY_GLB_MIME_TYPE), which the gallery supports: keep it as a prefix.
+	 *
+	 * Users who can upload files can pick any attachment in the Media Library, whatever post it's attached
+	 * to, so they can access any image. Other users can only access the images they can read.
+	 *
+	 * @param int $image_id The attachment ID.
+	 *
+	 * @return bool
+	 */
+	protected function can_access_image( $image_id ) {
+		if ( 'attachment' !== get_post_type( $image_id ) || 0 !== strpos( (string) get_post_mime_type( $image_id ), 'image/' ) ) {
+			return false;
+		}
+
+		return current_user_can( 'upload_files' ) || current_user_can( 'read_post', $image_id );
+	}
+
+	/**
 	 * This rest endpoint handler will fetch the public_id and transformations off of a list of images.
 	 *
 	 * @param \WP_REST_Request $request The request.
@@ -394,11 +507,11 @@ class Gallery extends Settings_Component {
 	public function rest_cloudinary_image_data( \WP_REST_Request $request ) {
 		$request_body = json_decode( $request->get_body(), true );
 
-		if ( empty( $request_body['images'] ) ) {
-			return new \WP_Error( 400, 'The "images" key must be present in the request body.' );
+		if ( empty( $request_body['images'] ) || ! is_array( $request_body['images'] ) ) {
+			return new \WP_Error( 'cloudinary_invalid_images', 'The "images" key must be present in the request body, as an array.', array( 'status' => 400 ) );
 		}
 
-		$image_data = $this->get_image_data( $request_body['images'] );
+		$image_data = $this->get_image_data( $request_body['images'], true );
 
 		return new \WP_REST_Response( $image_data );
 	}
@@ -530,6 +643,8 @@ class Gallery extends Settings_Component {
 
 		$attributes['mediaAssets'] = array();
 		foreach ( $attributes['selectedImages'] as $attachment ) {
+			$attachment = $this->contextualize_asset( $attachment );
+
 			// Since the gallery widget uses public ID's, if an attachment is deleted, it can still remain working in a gallery.
 			if ( ! wp_get_attachment_url( $attachment['attachmentId'] ) ) {
 				continue;
@@ -547,14 +662,7 @@ class Gallery extends Settings_Component {
 			$attributes['mediaAssets'][] = $attachment;
 		}
 
-		$attributes['cloudName'] = $this->plugin->components['connect']->get_cloud_name();
-
-		$credentials = $this->plugin->components['connect']->get_credentials();
-
-		if ( ! empty( $credentials['cname'] ) ) {
-			$attributes['secureDistribution'] = $credentials['cname'];
-			$attributes['privateCdn']         = true;
-		}
+		$attributes = array_merge( $attributes, $this->get_delivery_config() );
 
 		if ( ! empty( $attributes['customSettings'] ) ) {
 			if ( is_string( $attributes['customSettings'] ) &amp;&amp; ! is_admin() ) {
@@ -584,6 +692,46 @@ class Gallery extends Settings_Component {
 	}
 
 	/**
+	 * Swap a gallery asset for its contextualized attachment (e.g. the translation of the
+	 * attachment for the current language), so that the gallery delivers the same asset
+	 * WordPress would deliver in that context.
+	 *
+	 * The asset is left untouched when there is no contextualized attachment, or when it can't
+	 * be delivered from Cloudinary yet. That follows the same rule as the rest of the delivery
+	 * (Media::cloudinary_id()), which also queues the attachment for sync when needed.
+	 *
+	 * @param array $attachment The gallery asset, as stored in the block attributes.
+	 *
+	 * @return array
+	 */
+	protected function contextualize_asset( $attachment ) {
+		if ( empty( $attachment['attachmentId'] ) ) {
+			return $attachment;
+		}
+
+		$attachment_id = (int) $attachment['attachmentId'];
+
+		/** This filter is documented in php/class-delivery.php */
+		$contextualized_id = (int) apply_filters( 'cloudinary_contextualized_post_id', $attachment_id );
+
+		if ( empty( $contextualized_id ) || $contextualized_id === $attachment_id ) {
+			return $attachment;
+		}
+
+		if ( empty( $this->media->cloudinary_id( $contextualized_id ) ) ) {
+			return $attachment;
+		}
+
+		$attachment['attachmentId'] = $contextualized_id;
+		$attachment['publicId']     = $this->media->get_public_id( $contextualized_id, true );
+
+		// The stored transformations belong to the original attachment; they get rebuilt for the new one.
+		unset( $attachment['transformation'] );
+
+		return $attachment;
+	}
+
+	/**
 	 * Maybe decode the gallery configuration.
 	 * This has historical reasons, as it was used to be stored as encoded information.
 	 *
@@ -609,7 +757,7 @@ class Gallery extends Settings_Component {
 
 		// Can if front end and have the block.
 		if (
-			function_exists( 'has_block' ) &amp;&amp; has_block( 'cloudinary/gallery' )
+			has_block( 'cloudinary/gallery' )
 			&amp;&amp;
 			! is_admin()
 		) {
@@ -627,11 +775,6 @@ class Gallery extends Settings_Component {
 			) {
 				$can = true;
 			}
-		}
-
-		// Bail enqueuing the script several times.
-		if ( wp_script_is( self::GALLERY_LIBRARY_HANDLE ) ) {
-			$can = false;
 		}
 
 		/**
@@ -790,7 +933,7 @@ class Gallery extends Settings_Component {
 </div>
 
 <nav>
-	<h2><a href="index.html">Home</a></h2><h3>Actions</h3><ul><li><a href="cloudinary_connected.html">cloudinary_connected</a></li><li><a href="cloudinary_delete_asset.html">cloudinary_delete_asset</a></li><li><a href="cloudinary_download_asset.html">cloudinary_download_asset</a></li><li><a href="cloudinary_enable_crop_and_gravity_control.html">cloudinary_enable_crop_and_gravity_control</a></li><li><a href="cloudinary_flush_cache.html">cloudinary_flush_cache</a></li><li><a href="cloudinary_init_delivery.html">cloudinary_init_delivery</a></li><li><a href="cloudinary_init_settings.html">cloudinary_init_settings</a></li><li><a href="cloudinary_is_%257B$class_name%257D_active.html">cloudinary_is_{$class_name}_active</a></li><li><a href="cloudinary_lazy_load_bypass.html">cloudinary_lazy_load_bypass</a></li><li><a href="cloudinary_lazy_load_bypass_formats.html">cloudinary_lazy_load_bypass_formats</a></li><li><a href="cloudinary_media_filters.html">cloudinary_media_filters</a></li><li><a href="cloudinary_ready.html">cloudinary_ready</a></li><li><a href="cloudinary_register_extensions.html">cloudinary_register_extensions</a></li><li><a href="cloudinary_registered_sizes.html">cloudinary_registered_sizes</a></li><li><a href="cloudinary_responsive_images_bypass_formats.html">cloudinary_responsive_images_bypass_formats</a></li><li><a href="cloudinary_setting_get_value.html">cloudinary_setting_get_value</a></li><li><a href="cloudinary_string_replace.html">cloudinary_string_replace</a></li><li><a href="cloudinary_tag_skip_classes.html">cloudinary_tag_skip_classes</a></li><li><a href="cloudinary_unset_attributes.html">cloudinary_unset_attributes</a></li><li><a href="cloudinary_unsync_asset.html">cloudinary_unsync_asset</a></li><li><a href="cloudinary_upgrade_asset.html">cloudinary_upgrade_asset</a></li><li><a href="cloudinary_upload_args.html">cloudinary_upload_args</a></li><li><a href="cloudinary_uploaded_asset.html">cloudinary_uploaded_asset</a></li></ul><h3>Filters</h3><ul><li><a href="cloudinary_allow_glb_upload.html">cloudinary_allow_glb_upload</a></li><li><a href="cloudinary_allowed_extensions.html">cloudinary_allowed_extensions</a></li><li><a href="cloudinary_allowed_svg_tags.html">cloudinary_allowed_svg_tags</a></li><li><a href="cloudinary_analytics_enabled.html">cloudinary_analytics_enabled</a></li><li><a href="cloudinary_analytics_smoke_test.html">cloudinary_analytics_smoke_test</a></li><li><a href="cloudinary_apply_breakpoints.html">cloudinary_apply_breakpoints</a></li><li><a href="cloudinary_asset_payload.html">cloudinary_asset_payload</a></li><li><a href="cloudinary_asset_state.html">cloudinary_asset_state</a></li><li><a href="cloudinary_autosync_threads.html">cloudinary_autosync_threads</a></li><li><a href="cloudinary_build_queue_query.html">cloudinary_build_queue_query</a></li><li><a href="cloudinary_bypass_cache.html">cloudinary_bypass_cache</a></li><li><a href="cloudinary_bypass_seo_url.html">cloudinary_bypass_seo_url</a></li><li><a href="cloudinary_can_sync_asset.html">cloudinary_can_sync_asset</a></li><li><a href="cloudinary_content_url.html">cloudinary_content_url</a></li><li><a href="cloudinary_contextualized_post_id.html">cloudinary_contextualized_post_id</a></li><li><a href="cloudinary_current_post_id.html">cloudinary_current_post_id</a></li><li><a href="cloudinary_delivery_get_id.html">cloudinary_delivery_get_id</a></li><li><a href="cloudinary_delivery_searchable_url.html">cloudinary_delivery_searchable_url</a></li><li><a href="cloudinary_dns_prefetch_types.html">cloudinary_dns_prefetch_types</a></li><li><a href="cloudinary_edit_asset_permalink.html">cloudinary_edit_asset_permalink</a></li><li><a href="cloudinary_elementor_replace_background_images_in_css.html">cloudinary_elementor_replace_background_images_in_css</a></li><li><a href="cloudinary_filter_unknown_urls.html">cloudinary_filter_unknown_urls</a></li><li><a href="cloudinary_get_signature.html">cloudinary_get_signature</a></li><li><a href="cloudinary_home_url.html">cloudinary_home_url</a></li><li><a href="cloudinary_ignored_class_keywords.html">cloudinary_ignored_class_keywords</a></li><li><a href="cloudinary_ignored_data_keywords.html">cloudinary_ignored_data_keywords</a></li><li><a href="cloudinary_is_content_dir.html">cloudinary_is_content_dir</a></li><li><a href="cloudinary_is_deliverable.html">cloudinary_is_deliverable</a></li><li><a href="cloudinary_is_media.html">cloudinary_is_media</a></li><li><a href="cloudinary_is_uploadable_media.html">cloudinary_is_uploadable_media</a></li><li><a href="cloudinary_lazy_load_bypass_classes.html">cloudinary_lazy_load_bypass_classes</a></li><li><a href="cloudinary_local_url.html">cloudinary_local_url</a></li><li><a href="cloudinary_max_files_import.html">cloudinary_max_files_import</a></li><li><a href="cloudinary_media_context.html">cloudinary_media_context</a></li><li><a href="cloudinary_media_context_query.html">cloudinary_media_context_query</a></li><li><a href="cloudinary_media_context_things.html">cloudinary_media_context_things</a></li><li><a href="cloudinary_meta_boxes.html">cloudinary_meta_boxes</a></li><li><a href="cloudinary_migrate_legacy_meta.html">cloudinary_migrate_legacy_meta</a></li><li><a href="cloudinary_on_demand_sync_limit.html">cloudinary_on_demand_sync_limit</a></li><li><a href="cloudinary_parse_element.html">cloudinary_parse_element</a></li><li><a href="cloudinary_plugin_asset_cache_filters.html">cloudinary_plugin_asset_cache_filters</a></li><li><a href="cloudinary_plugin_asset_cache_inline_types.html">cloudinary_plugin_asset_cache_inline_types</a></li><li><a href="cloudinary_queue_threads.html">cloudinary_queue_threads</a></li><li><a href="cloudinary_raw_url.html">cloudinary_raw_url</a></li><li><a href="cloudinary_rest_url.html">cloudinary_rest_url</a></li><li><a href="cloudinary_seo_public_id.html">cloudinary_seo_public_id</a></li><li><a href="cloudinary_set_usable_asset.html">cloudinary_set_usable_asset</a></li><li><a href="cloudinary_settings_save_setting.html">cloudinary_settings_save_setting</a></li><li><a href="cloudinary_site_url.html">cloudinary_site_url</a></li><li><a href="cloudinary_skip_parse_element.html">cloudinary_skip_parse_element</a></li><li><a href="cloudinary_skip_responsive_breakpoints.html">cloudinary_skip_responsive_breakpoints</a></li><li><a href="cloudinary_sync_base.html">cloudinary_sync_base</a></li><li><a href="cloudinary_sync_base_struct.html">cloudinary_sync_base_struct</a></li><li><a href="cloudinary_sync_loop_strikes.html">cloudinary_sync_loop_strikes</a></li><li><a href="cloudinary_sync_type_retry_limit.html">cloudinary_sync_type_retry_limit</a></li><li><a href="cloudinary_task_capability.html">cloudinary_task_capability</a></li><li><a href="cloudinary_task_capability_%257Btask%257D.html">cloudinary_task_capability_{task}</a></li><li><a href="cloudinary_thread_queue_details_query.html">cloudinary_thread_queue_details_query</a></li><li><a href="cloudinary_upgrade_sequence.html">cloudinary_upgrade_sequence</a></li><li><a href="cloudinary_upload_eager_formats.html">cloudinary_upload_eager_formats</a></li><li><a href="cloudinary_use_original_image.html">cloudinary_use_original_image</a></li><li><a href="intermediate_image_sizes_advanced.html">intermediate_image_sizes_advanced</a></li></ul>
+	<h2><a href="index.html">Home</a></h2><h3>Actions</h3><ul><li><a href="cloudinary_connected.html">cloudinary_connected</a></li><li><a href="cloudinary_delete_asset.html">cloudinary_delete_asset</a></li><li><a href="cloudinary_download_asset.html">cloudinary_download_asset</a></li><li><a href="cloudinary_enable_crop_and_gravity_control.html">cloudinary_enable_crop_and_gravity_control</a></li><li><a href="cloudinary_flush_cache.html">cloudinary_flush_cache</a></li><li><a href="cloudinary_init_delivery.html">cloudinary_init_delivery</a></li><li><a href="cloudinary_init_settings.html">cloudinary_init_settings</a></li><li><a href="cloudinary_is_%257B$class_name%257D_active.html">cloudinary_is_{$class_name}_active</a></li><li><a href="cloudinary_lazy_load_bypass.html">cloudinary_lazy_load_bypass</a></li><li><a href="cloudinary_lazy_load_bypass_formats.html">cloudinary_lazy_load_bypass_formats</a></li><li><a href="cloudinary_media_filters.html">cloudinary_media_filters</a></li><li><a href="cloudinary_ready.html">cloudinary_ready</a></li><li><a href="cloudinary_register_extensions.html">cloudinary_register_extensions</a></li><li><a href="cloudinary_registered_sizes.html">cloudinary_registered_sizes</a></li><li><a href="cloudinary_responsive_images_bypass_formats.html">cloudinary_responsive_images_bypass_formats</a></li><li><a href="cloudinary_setting_get_value.html">cloudinary_setting_get_value</a></li><li><a href="cloudinary_string_replace.html">cloudinary_string_replace</a></li><li><a href="cloudinary_tag_skip_classes.html">cloudinary_tag_skip_classes</a></li><li><a href="cloudinary_unset_attributes.html">cloudinary_unset_attributes</a></li><li><a href="cloudinary_unsync_asset.html">cloudinary_unsync_asset</a></li><li><a href="cloudinary_upgrade_asset.html">cloudinary_upgrade_asset</a></li><li><a href="cloudinary_upload_args.html">cloudinary_upload_args</a></li><li><a href="cloudinary_uploaded_asset.html">cloudinary_uploaded_asset</a></li><li><a href="cloudinary_version_upgrade.html">cloudinary_version_upgrade</a></li></ul><h3>Filters</h3><ul><li><a href="cloudinary_allow_glb_upload.html">cloudinary_allow_glb_upload</a></li><li><a href="cloudinary_allowed_extensions.html">cloudinary_allowed_extensions</a></li><li><a href="cloudinary_allowed_svg_tags.html">cloudinary_allowed_svg_tags</a></li><li><a href="cloudinary_analytics_enabled.html">cloudinary_analytics_enabled</a></li><li><a href="cloudinary_analytics_smoke_test.html">cloudinary_analytics_smoke_test</a></li><li><a href="cloudinary_apply_breakpoints.html">cloudinary_apply_breakpoints</a></li><li><a href="cloudinary_asset_payload.html">cloudinary_asset_payload</a></li><li><a href="cloudinary_asset_state.html">cloudinary_asset_state</a></li><li><a href="cloudinary_autosync_threads.html">cloudinary_autosync_threads</a></li><li><a href="cloudinary_build_queue_query.html">cloudinary_build_queue_query</a></li><li><a href="cloudinary_bypass_cache.html">cloudinary_bypass_cache</a></li><li><a href="cloudinary_bypass_seo_url.html">cloudinary_bypass_seo_url</a></li><li><a href="cloudinary_can_sync_asset.html">cloudinary_can_sync_asset</a></li><li><a href="cloudinary_content_url.html">cloudinary_content_url</a></li><li><a href="cloudinary_contextualized_post_id.html">cloudinary_contextualized_post_id</a></li><li><a href="cloudinary_contextualized_term.html">cloudinary_contextualized_term</a></li><li><a href="cloudinary_current_post_id.html">cloudinary_current_post_id</a></li><li><a href="cloudinary_delivery_get_id.html">cloudinary_delivery_get_id</a></li><li><a href="cloudinary_delivery_searchable_url.html">cloudinary_delivery_searchable_url</a></li><li><a href="cloudinary_dns_prefetch_types.html">cloudinary_dns_prefetch_types</a></li><li><a href="cloudinary_edit_asset_permalink.html">cloudinary_edit_asset_permalink</a></li><li><a href="cloudinary_elementor_replace_background_images_in_css.html">cloudinary_elementor_replace_background_images_in_css</a></li><li><a href="cloudinary_filter_unknown_urls.html">cloudinary_filter_unknown_urls</a></li><li><a href="cloudinary_get_signature.html">cloudinary_get_signature</a></li><li><a href="cloudinary_home_url.html">cloudinary_home_url</a></li><li><a href="cloudinary_ignored_class_keywords.html">cloudinary_ignored_class_keywords</a></li><li><a href="cloudinary_ignored_data_keywords.html">cloudinary_ignored_data_keywords</a></li><li><a href="cloudinary_is_content_dir.html">cloudinary_is_content_dir</a></li><li><a href="cloudinary_is_deliverable.html">cloudinary_is_deliverable</a></li><li><a href="cloudinary_is_media.html">cloudinary_is_media</a></li><li><a href="cloudinary_is_uploadable_media.html">cloudinary_is_uploadable_media</a></li><li><a href="cloudinary_lazy_load_bypass_classes.html">cloudinary_lazy_load_bypass_classes</a></li><li><a href="cloudinary_lazy_load_in_initial_viewport.html">cloudinary_lazy_load_in_initial_viewport</a></li><li><a href="cloudinary_local_url.html">cloudinary_local_url</a></li><li><a href="cloudinary_max_files_import.html">cloudinary_max_files_import</a></li><li><a href="cloudinary_media_context.html">cloudinary_media_context</a></li><li><a href="cloudinary_media_context_query.html">cloudinary_media_context_query</a></li><li><a href="cloudinary_media_context_things.html">cloudinary_media_context_things</a></li><li><a href="cloudinary_meta_boxes.html">cloudinary_meta_boxes</a></li><li><a href="cloudinary_migrate_legacy_meta.html">cloudinary_migrate_legacy_meta</a></li><li><a href="cloudinary_on_demand_sync_limit.html">cloudinary_on_demand_sync_limit</a></li><li><a href="cloudinary_parse_element.html">cloudinary_parse_element</a></li><li><a href="cloudinary_plugin_asset_cache_filters.html">cloudinary_plugin_asset_cache_filters</a></li><li><a href="cloudinary_plugin_asset_cache_inline_types.html">cloudinary_plugin_asset_cache_inline_types</a></li><li><a href="cloudinary_queue_threads.html">cloudinary_queue_threads</a></li><li><a href="cloudinary_raw_url.html">cloudinary_raw_url</a></li><li><a href="cloudinary_rest_url.html">cloudinary_rest_url</a></li><li><a href="cloudinary_seo_public_id.html">cloudinary_seo_public_id</a></li><li><a href="cloudinary_set_usable_asset.html">cloudinary_set_usable_asset</a></li><li><a href="cloudinary_settings_save_setting.html">cloudinary_settings_save_setting</a></li><li><a href="cloudinary_site_url.html">cloudinary_site_url</a></li><li><a href="cloudinary_skip_parse_element.html">cloudinary_skip_parse_element</a></li><li><a href="cloudinary_skip_responsive_breakpoints.html">cloudinary_skip_responsive_breakpoints</a></li><li><a href="cloudinary_sync_base.html">cloudinary_sync_base</a></li><li><a href="cloudinary_sync_base_struct.html">cloudinary_sync_base_struct</a></li><li><a href="cloudinary_sync_loop_strikes.html">cloudinary_sync_loop_strikes</a></li><li><a href="cloudinary_sync_type_retry_limit.html">cloudinary_sync_type_retry_limit</a></li><li><a href="cloudinary_task_capability.html">cloudinary_task_capability</a></li><li><a href="cloudinary_task_capability_%257Btask%257D.html">cloudinary_task_capability_{task}</a></li><li><a href="cloudinary_thread_queue_details_query.html">cloudinary_thread_queue_details_query</a></li><li><a href="cloudinary_upgrade_sequence.html">cloudinary_upgrade_sequence</a></li><li><a href="cloudinary_upload_eager_formats.html">cloudinary_upload_eager_formats</a></li><li><a href="cloudinary_use_original_image.html">cloudinary_use_original_image</a></li><li><a href="intermediate_image_sizes_advanced.html">intermediate_image_sizes_advanced</a></li></ul>
 </nav>
 
 <br class="clear">
