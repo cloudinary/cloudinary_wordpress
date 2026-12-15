@@ -213,10 +213,19 @@ class Test_WPML_Transformations_Lock extends WP_UnitTestCase {
 	public function test_translated_post_is_locked() {
 		list( $original, $translation ) = $this->make_post_pair();
 		add_filter(
-			'wpml_translated_language_name',
+			'wpml_get_user_admin_language',
 			static function () {
-				return 'English';
+				return 'de';
 			}
+		);
+		add_filter(
+			'wpml_translated_language_name',
+			static function ( $name, $code, $display_code ) {
+				// The name is given in the admin language, not in the language of the edited content.
+				return 'en' === $code && 'de' === $display_code ? 'English' : 'Other';
+			},
+			10,
+			3
 		);
 
 		$lock = $this->post_lock( $translation );

@@ -409,7 +409,9 @@ class WPML extends Integrations {
 
 		$language = '';
 		if ( ! empty( $source['language'] ) ) {
-			$language = apply_filters( 'wpml_translated_language_name', null, $source['language'] );
+			// Name the language in the admin language, not in the language of the content being edited.
+			$admin_language = apply_filters( 'wpml_get_user_admin_language', null, get_current_user_id() );
+			$language       = apply_filters( 'wpml_translated_language_name', null, $source['language'], $admin_language );
 			$language = is_string( $language ) && '' !== $language ? $language : $source['language'];
 		}
 
