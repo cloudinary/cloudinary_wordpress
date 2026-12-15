@@ -22,13 +22,22 @@ const LockHelp = ( { lock } ) => (
 	</>
 );
 
+// The featured image panel of the post sidebar. Since WordPress 7.2 it uses the featured_media
+// field, which flags the featured image flow but doesn't pass a modal class.
+const isFeaturedImage = ( props ) =>
+	!! (
+		props.modalClass ||
+		props.featuredImageFlow ||
+		props.unstableFeaturedImageFlow
+	);
+
 // Set our component.
 let FeaturedTransformationsToggle = ( props ) => {
 	const lock = getLock();
 
 	return (
 		<>
-			{ props.modalClass && (
+			{ isFeaturedImage( props ) && (
 				<ToggleControl
 					label={ __(
 						'Overwrite Cloudinary Global Transformations',
