@@ -146,6 +146,19 @@ Your site is now setup to start using Cloudinary.
 
 == Changelog ==
 
+= 3.4.0 (15 December 2026) =
+
+New features:
+
+* Use the crop and gravity settings in production. The feature is now generally available and no longer marked as beta
+
+Fixes and improvements:
+
+* Added compatibility with WordPress 7.2
+* Fixed an issue that left the Cloudinary Product Gallery block preview blank in the iframed block editor, the default in WordPress 7.x
+* Fixed an issue that caused the Cloudinary Product Gallery block preview to ignore the block's Custom Settings
+* Fixed WPML compatibility issues. The Cloudinary Product Gallery block now shows translated images, and translated posts now inherit category image transformations and the featured image Overwrite Global Transformations setting
+
 = 3.3.9 (11 November 2026) =
 
 * Fixed failed DAM downloads being reported as successful and creating empty Media Library attachments. Failed imports now return an error and are logged
