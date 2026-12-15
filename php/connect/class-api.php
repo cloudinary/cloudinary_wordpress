@@ -527,7 +527,7 @@ class Api {
 		 * @return  bool
 		 */
 		$use_original = apply_filters( 'cloudinary_use_original_image', true, $attachment_id );
-		if ( $use_original && function_exists( 'wp_get_original_image_url' ) && wp_attachment_is_image( $attachment_id ) ) {
+		if ( $use_original && wp_attachment_is_image( $attachment_id ) ) {
 			$file_url = wp_get_original_image_url( $attachment_id );
 		} else {
 			$file_url = wp_get_attachment_url( $attachment_id );

@@ -144,11 +144,9 @@ class Utils {
 	 * @return array
 	 */
 	public static function get_tag_attributes( $tag ) {
-		$tag    = strstr( $tag, ' ', false );
-		$tag    = trim( $tag, '> ' );
-		$args   = shortcode_parse_atts( $tag );
+		$parsed = self::parse_html_tag( (string) $tag );
 		$return = array();
-		foreach ( $args as $key => $value ) {
+		foreach ( $parsed['atts'] as $key => $value ) {
 			if ( is_int( $key ) ) {
 				$return[ $value ] = 'true';
 				continue;
@@ -157,6 +155,90 @@ class Utils {
 		}
 
 		return $return;
+	}
+
+	/**
+	 * Parse the first HTML tag in a string with the WordPress HTML API.
+	 *
+	 * Attribute names are lowercase and values are decoded. Boolean attributes use numeric keys,
+	 * the same as shortcode_parse_atts(), so Component::build_attributes() writes them back as is.
+	 *
+	 * @param string $html The HTML that starts with the tag.
+	 *
+	 * @return array{tag: string, atts: array<int|string, string>}
+	 */
+	public static function parse_html_tag( $html ) {
+		$parsed    = array(
+			'tag'  => '',
+			'atts' => array(),
+		);
+		$processor = new \WP_HTML_Tag_Processor( (string) $html );
+		if ( ! $processor->next_tag() ) {
+			return $parsed;
+		}
+
+		$parsed['tag'] = strtolower( $processor->get_tag() );
+		$names         = $processor->get_attribute_names_with_prefix( '' );
+		foreach ( (array) $names as $name ) {
+			$value = $processor->get_attribute( $name );
+			if ( true === $value ) {
+				$parsed['atts'][] = $name;
+				continue;
+			}
+			$parsed['atts'][ $name ] = (string) $value;
+		}
+
+		return $parsed;
+	}
+
+	/**
+	 * Escape the attribute values that are unchanged from an original tag, so they render as before.
+	 *
+	 * The values from parse_html_tag() are decoded. Component::build_attributes() escapes them again with
+	 * esc_attr(), which does not encode the entities it finds, so a value that shows entity text
+	 * (alt="Use &amp;lt;img&amp;gt;", shown as "Use &lt;img&gt;") would be decoded one level too
+	 * far and render as "Use <img>". Escaping it here with double encoding on restores it.
+	 *
+	 * Values that differ from the original tag are left as they are, as other code may pass them
+	 * already escaped. A value with no "&" is left as is too, as esc_attr() handles it the same way.
+	 *
+	 * @param array  $atts     The attributes to build the tag from.
+	 * @param string $original The original tag the attributes were parsed from.
+	 *
+	 * @return array
+	 */
+	public static function escape_original_attributes( $atts, $original ) {
+		$original_atts = self::parse_html_tag( (string) $original )['atts'];
+		foreach ( $atts as $name => $value ) {
+			if (
+				is_string( $name )
+				&& is_string( $value )
+				&& false !== strpos( $value, '&' )
+				&& isset( $original_atts[ $name ] )
+				&& $original_atts[ $name ] === $value
+			) {
+				$atts[ $name ] = htmlspecialchars( $value, ENT_QUOTES, get_bloginfo( 'charset' ), true );
+			}
+		}
+
+		return $atts;
+	}
+
+	/**
+	 * Remove an attribute from the first tag in an HTML string.
+	 *
+	 * @param string $html      The HTML.
+	 * @param string $attribute The attribute name.
+	 *
+	 * @return string
+	 */
+	public static function remove_tag_attribute( $html, $attribute ) {
+		$processor = new \WP_HTML_Tag_Processor( (string) $html );
+		if ( $processor->next_tag() ) {
+			$processor->remove_attribute( $attribute );
+		}
+
+		return $processor->get_updated_html();
 	}
 
 	/**
@@ -545,15 +627,7 @@ class Utils {
 	 * @param string $javascript Inline JavaScript code.
 	 */
 	public static function print_inline_tag( $javascript ) {
-		if ( function_exists( 'wp_print_inline_script_tag' ) ) {
-			wp_print_inline_script_tag( $javascript );
-
-			return;
-		}
-
-		$javascript = "\n" . trim( $javascript, "\n\r " ) . "\n";
-
-		printf( "<script type='text/javascript'>%s</script>\n", $javascript ); // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped
+		wp_print_inline_script_tag( $javascript );
 	}
 
 	/**
@@ -768,13 +842,7 @@ class Utils {
 	 * @return WP_Post|null
 	 */
 	public static function get_post_parent( $post = null ) {
-		// get_post_parent() was added in WP 6.0; keep a fallback for older supported versions.
-		if ( is_callable( 'get_post_parent' ) ) { // @phpstan-ignore function.alreadyNarrowedType
-			return get_post_parent( $post );
-		}
-
-		$wp_post = get_post( $post ); // @phpstan-ignore deadCode.unreachable
-		return ! empty( $wp_post->post_parent ) ? get_post( $wp_post->post_parent ) : null;
+		return get_post_parent( $post );
 	}
 
 	/**

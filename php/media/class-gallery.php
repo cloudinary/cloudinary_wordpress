@@ -183,16 +183,14 @@ class Gallery extends Settings_Component {
 			return;
 		}
 
-		wp_enqueue_script(
-			self::GALLERY_LIBRARY_HANDLE,
-			CLOUDINARY_ENDPOINTS_GALLERY,
-			array(),
-			$this->plugin->version,
-			true
-		);
+		$this->enqueue_library_script();
 
-		$json_config = wp_json_encode( $this->get_config() );
-		wp_add_inline_script( self::GALLERY_LIBRARY_HANDLE, "var CLD_GALLERY_CONFIG = {$json_config};" );
+		// Add the config once, even if the library was already enqueued
+		// without it (e.g. for the editor canvas on `enqueue_block_assets`).
+		if ( ! $this->has_inline_config() ) {
+			$json_config = wp_json_encode( $this->get_config() );
+			wp_add_inline_script( self::GALLERY_LIBRARY_HANDLE, "var CLD_GALLERY_CONFIG = {$json_config};" );
+		}
 
 		wp_enqueue_script(
 			'cloudinary-gallery-init',
@@ -201,6 +199,53 @@ class Gallery extends Settings_Component {
 			$this->plugin->version,
 			true
 		);
+	}
+
+	/**
+	 * Enqueue the Product Gallery library script.
+	 */
+	private function enqueue_library_script() {
+		wp_enqueue_script(
+			self::GALLERY_LIBRARY_HANDLE,
+			CLOUDINARY_ENDPOINTS_GALLERY,
+			array(),
+			$this->plugin->version,
+			true
+		);
+	}
+
+	/**
+	 * Check whether the gallery config has been added to the library script.
+	 *
+	 * @return bool
+	 */
+	private function has_inline_config() {
+		$inline = wp_scripts()->get_data( self::GALLERY_LIBRARY_HANDLE, 'after' );
+
+		return is_array( $inline ) && false !== strpos( implode( '', $inline ), 'var CLD_GALLERY_CONFIG' );
+	}
+
+	/**
+	 * Get the delivery settings of the connected account for rendering galleries.
+	 *
+	 * Used both on the front end and for the block editor preview, so that
+	 * both render with the same cloud name and custom domain settings.
+	 *
+	 * @return array
+	 */
+	protected function get_delivery_config() {
+		$config = array(
+			'cloudName' => $this->plugin->components['connect']->get_cloud_name(),
+		);
+
+		$credentials = $this->plugin->components['connect']->get_credentials();
+
+		if ( ! empty( $credentials['cname'] ) ) {
+			$config['secureDistribution'] = $credentials['cname'];
+			$config['privateCdn']         = true;
+		}
+
+		return $config;
 	}
 
 	/**
@@ -285,10 +330,13 @@ class Gallery extends Settings_Component {
 		);
 
 		wp_add_inline_script( 'cloudinary-gallery-block-js', 'var CLD_REST_ENDPOINT = "/' . REST_API::BASE . '";', 'before' );
+
+		$delivery_config = wp_json_encode( $this->get_delivery_config() );
+		wp_add_inline_script( 'cloudinary-gallery-block-js', "var CLD_GALLERY_DELIVERY = {$delivery_config};", 'before' );
 	}
 
 	/**
-	 * Enqueue the gallery block editor styles.
+	 * Enqueue the gallery block editor styles and the gallery library for the editor canvas.
 	 *
 	 * Registered on `enqueue_block_assets` so the styles are injected into the
 	 * iframed block editor correctly. As of WordPress 7.1 the post editor is
@@ -298,6 +346,15 @@ class Gallery extends Settings_Component {
 	public function block_editor_styles() {
 		if ( ! is_admin() ) {
 			return;
+		}
+
+		// The gallery block preview is rendered inside the editor canvas, which
+		// is an iframe in the iframed block editor. The Product Gallery library
+		// must be loaded in that document too, since the widget looks up its
+		// container in its own document and validates its config against its
+		// own frame's globals.
+		if ( $this->maybe_enqueue_scripts() ) {
+			$this->enqueue_library_script();
 		}
 
 		wp_enqueue_style(
@@ -311,15 +368,25 @@ class Gallery extends Settings_Component {
 	/**
 	 * Fetches image public id and transformations.
 	 *
-	 * @param array|int[]|array[] $images An array of image IDs or a multi-dimensional array with url and id keys.
+	 * With access checks, for images the current user picked in the block editor, images that are not image
+	 * attachments, or that the user can't access, are skipped, and unsynced images are only uploaded if the
+	 * user can upload files. Without them, for images the site itself delivers (e.g. on WooCommerce product
+	 * pages, for any visitor), every image is used and unsynced ones are uploaded on demand.
+	 *
+	 * @param array|int[]|array[] $images       An array of image IDs or a multi-dimensional array with url and id keys.
+	 * @param bool                $check_access Whether to check the current user's access to each image.
 	 *
 	 * @return array
 	 */
-	public function get_image_data( array $images ) {
+	public function get_image_data( array $images, $check_access = false ) {
 		$image_data = array();
 
 		foreach ( $images as $index => $image ) {
-			$image_id = is_int( $image ) ? $image : $image['id'];
+			$image_id = $this->get_image_id( $image );
+
+			if ( ! $image_id || ( $check_access && ! $this->can_access_image( $image_id ) ) ) {
+				continue;
+			}
 
 			$transformations = null;
 			$data            = array();
@@ -329,6 +396,11 @@ class Gallery extends Settings_Component {
 
 			// Fetch the public id by either syncing NOW or getting the current public id.
 			if ( ! $this->media->has_public_id( $image_id ) ) {
+				// Syncing uploads the asset to Cloudinary, so it requires the capability to upload files.
+				if ( $check_access && ! current_user_can( 'upload_files' ) ) {
+					continue;
+				}
+
 				$res = $this->media->sync->managers['upload']->upload_asset( $image_id );
 
 				if ( is_wp_error( $res ) ) {
@@ -351,6 +423,47 @@ class Gallery extends Settings_Component {
 	}
 
 	/**
+	 * Get the image ID from an image passed to get_image_data().
+	 *
+	 * @param mixed $image An image ID, or an array with an id key.
+	 *
+	 * @return int The image ID, or 0 if it's not a positive integer.
+	 */
+	protected function get_image_id( $image ) {
+		if ( is_array( $image ) ) {
+			$image = isset( $image['id'] ) ? $image['id'] : 0;
+		}
+
+		// Only integers and integer strings: filter_var() would also accept booleans.
+		if ( ! is_int( $image ) && ! is_string( $image ) ) {
+			return 0;
+		}
+
+		return (int) filter_var( $image, FILTER_VALIDATE_INT, array( 'options' => array( 'min_range' => 1 ) ) );
+	}
+
+	/**
+	 * Check if the current user can access an image in the gallery block.
+	 *
+	 * The image must be an image attachment, which is all the block accepts. The `image/` prefix also
+	 * covers 3D models (Gallery::GALLERY_GLB_MIME_TYPE), which the gallery supports: keep it as a prefix.
+	 *
+	 * Users who can upload files can pick any attachment in the Media Library, whatever post it's attached
+	 * to, so they can access any image. Other users can only access the images they can read.
+	 *
+	 * @param int $image_id The attachment ID.
+	 *
+	 * @return bool
+	 */
+	protected function can_access_image( $image_id ) {
+		if ( 'attachment' !== get_post_type( $image_id ) || 0 !== strpos( (string) get_post_mime_type( $image_id ), 'image/' ) ) {
+			return false;
+		}
+
+		return current_user_can( 'upload_files' ) || current_user_can( 'read_post', $image_id );
+	}
+
+	/**
 	 * This rest endpoint handler will fetch the public_id and transformations off of a list of images.
 	 *
 	 * @param \WP_REST_Request $request The request.
@@ -360,11 +473,11 @@ class Gallery extends Settings_Component {
 	public function rest_cloudinary_image_data( \WP_REST_Request $request ) {
 		$request_body = json_decode( $request->get_body(), true );
 
-		if ( empty( $request_body['images'] ) ) {
-			return new \WP_Error( 400, 'The "images" key must be present in the request body.' );
+		if ( empty( $request_body['images'] ) || ! is_array( $request_body['images'] ) ) {
+			return new \WP_Error( 'cloudinary_invalid_images', 'The "images" key must be present in the request body, as an array.', array( 'status' => 400 ) );
 		}
 
-		$image_data = $this->get_image_data( $request_body['images'] );
+		$image_data = $this->get_image_data( $request_body['images'], true );
 
 		return new \WP_REST_Response( $image_data );
 	}
@@ -496,6 +609,8 @@ class Gallery extends Settings_Component {
 
 		$attributes['mediaAssets'] = array();
 		foreach ( $attributes['selectedImages'] as $attachment ) {
+			$attachment = $this->contextualize_asset( $attachment );
+
 			// Since the gallery widget uses public ID's, if an attachment is deleted, it can still remain working in a gallery.
 			if ( ! wp_get_attachment_url( $attachment['attachmentId'] ) ) {
 				continue;
@@ -513,14 +628,7 @@ class Gallery extends Settings_Component {
 			$attributes['mediaAssets'][] = $attachment;
 		}
 
-		$attributes['cloudName'] = $this->plugin->components['connect']->get_cloud_name();
-
-		$credentials = $this->plugin->components['connect']->get_credentials();
-
-		if ( ! empty( $credentials['cname'] ) ) {
-			$attributes['secureDistribution'] = $credentials['cname'];
-			$attributes['privateCdn']         = true;
-		}
+		$attributes = array_merge( $attributes, $this->get_delivery_config() );
 
 		if ( ! empty( $attributes['customSettings'] ) ) {
 			if ( is_string( $attributes['customSettings'] ) && ! is_admin() ) {
@@ -550,6 +658,46 @@ class Gallery extends Settings_Component {
 	}
 
 	/**
+	 * Swap a gallery asset for its contextualized attachment (e.g. the translation of the
+	 * attachment for the current language), so that the gallery delivers the same asset
+	 * WordPress would deliver in that context.
+	 *
+	 * The asset is left untouched when there is no contextualized attachment, or when it can't
+	 * be delivered from Cloudinary yet. That follows the same rule as the rest of the delivery
+	 * (Media::cloudinary_id()), which also queues the attachment for sync when needed.
+	 *
+	 * @param array $attachment The gallery asset, as stored in the block attributes.
+	 *
+	 * @return array
+	 */
+	protected function contextualize_asset( $attachment ) {
+		if ( empty( $attachment['attachmentId'] ) ) {
+			return $attachment;
+		}
+
+		$attachment_id = (int) $attachment['attachmentId'];
+
+		/** This filter is documented in php/class-delivery.php */
+		$contextualized_id = (int) apply_filters( 'cloudinary_contextualized_post_id', $attachment_id );
+
+		if ( empty( $contextualized_id ) || $contextualized_id === $attachment_id ) {
+			return $attachment;
+		}
+
+		if ( empty( $this->media->cloudinary_id( $contextualized_id ) ) ) {
+			return $attachment;
+		}
+
+		$attachment['attachmentId'] = $contextualized_id;
+		$attachment['publicId']     = $this->media->get_public_id( $contextualized_id, true );
+
+		// The stored transformations belong to the original attachment; they get rebuilt for the new one.
+		unset( $attachment['transformation'] );
+
+		return $attachment;
+	}
+
+	/**
 	 * Maybe decode the gallery configuration.
 	 * This has historical reasons, as it was used to be stored as encoded information.
 	 *
@@ -575,7 +723,7 @@ class Gallery extends Settings_Component {
 
 		// Can if front end and have the block.
 		if (
-			function_exists( 'has_block' ) && has_block( 'cloudinary/gallery' )
+			has_block( 'cloudinary/gallery' )
 			&&
 			! is_admin()
 		) {
@@ -593,11 +741,6 @@ class Gallery extends Settings_Component {
 			) {
 				$can = true;
 			}
-		}
-
-		// Bail enqueuing the script several times.
-		if ( wp_script_is( self::GALLERY_LIBRARY_HANDLE ) ) {
-			$can = false;
 		}
 
 		/**

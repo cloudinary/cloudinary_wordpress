@@ -195,12 +195,16 @@ class Video {
 	/**
 	 * Fallback for render_block_data filter.
 	 *
+	 * @deprecated 3.4.0 The render_block_data filter is always available on the supported WordPress versions.
+	 *
 	 * @param string $block_content The block content about to be appended.
 	 * @param array  $block         The full block, including name and attributes.
 	 *
 	 * @return string
 	 */
 	public function filter_video_block_render_block( $block_content, array $block ) {
+		_deprecated_function( __METHOD__, '3.4.0', __CLASS__ . '::filter_video_block_pre_render()' );
+
 		if ( 'core/video' === $block['blockName'] ) {
 			remove_filter( 'render_block', array( $this, 'filter_video_block_render_block' ), 10 );
 
@@ -211,6 +215,33 @@ class Video {
 		}
 
 		return $block_content;
+	}
+
+	/**
+	 * Replace the src and poster URLs of the first video tag in an HTML string.
+	 *
+	 * The URLs are compared decoded, as Utils::get_tag_attributes() returns them, so a URL with
+	 * "&amp;" in the HTML still matches.
+	 *
+	 * @param string $html         The HTML that contains the video tag.
+	 * @param array  $replacements The new URLs, keyed by the decoded old URL.
+	 *
+	 * @return string
+	 */
+	public function replace_tag_urls( $html, $replacements ) {
+		$processor = new \WP_HTML_Tag_Processor( $html );
+		if ( ! $processor->next_tag( array( 'tag_name' => 'VIDEO' ) ) ) {
+			return $html;
+		}
+
+		foreach ( array( 'src', 'poster' ) as $name ) {
+			$value = $processor->get_attribute( $name );
+			if ( is_string( $value ) && ! empty( $replacements[ $value ] ) ) {
+				$processor->set_attribute( $name, $replacements[ $value ] );
+			}
+		}
+
+		return $processor->get_updated_html();
 	}
 
 	/**
@@ -259,8 +290,10 @@ class Video {
 						unset( $attributes['src'] );
 						$content = $this->build_video_embed( $attachment_id, $attributes, $overwrite_transformations );
 					} else {
-						$url     = $this->media->cloudinary_url( $attachment_id );
-						$content = str_replace( $attributes['src'], $url, $content );
+						$replacements = array();
+						if ( ! empty( $attributes['src'] ) ) {
+							$replacements[ $attributes['src'] ] = $this->media->cloudinary_url( $attachment_id );
+						}
 
 						if ( ! empty( $attributes['poster'] ) ) {
 							// Maybe local URL.
@@ -268,10 +301,12 @@ class Video {
 								$post_id = Utils::attachment_url_to_postid( $attributes['poster'] );
 								$url     = $this->media->cloudinary_url( $post_id );
 								if ( $url ) {
-									$content = str_replace( $attributes['poster'], $url, $content );
+									$replacements[ $attributes['poster'] ] = $url;
 								}
 							}
 						}
+
+						$content = $this->replace_tag_urls( $content, $replacements );
 					}
 				}
 			} elseif ( $this->player_enabled() ) {
@@ -626,12 +661,7 @@ class Video {
 		add_filter( 'cloudinary_default_freeform_transformations_video', array( $this, 'default_video_freeform_transformations' ), 10 );
 		if ( ! is_admin() ) {
 			// Filter for block rendering.
-			if ( has_filter( 'render_block_data' ) ) {
-				add_filter( 'render_block_data', array( $this, 'filter_video_block_pre_render' ), 10, 2 );
-			} else {
-				// The render_block_data filter was only introduced on WP 5.1.0. This is the fallback for 5.0.*.
-				add_filter( 'render_block', array( $this, 'filter_video_block_render_block' ), 10, 2 );
-			}
+			add_filter( 'render_block_data', array( $this, 'filter_video_block_pre_render' ), 10, 2 );
 		} else {
 			// Remove the _i query var in admin, when the video shortcode is used.
 			add_filter(

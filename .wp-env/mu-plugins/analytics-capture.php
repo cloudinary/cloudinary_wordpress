@@ -132,6 +132,16 @@ function cld_analytics_capture_intercept( $preempt, $parsed_args, $url ) {
 		FILE_APPEND | LOCK_EX
 	);
 
+	// Opt-in pass-through, to send test events to the real collector on purpose (e.g. to check
+	// them on the analytics side). Only custom events go through: the deactivation reason
+	// endpoint posts to a support channel, so it stays preempted.
+	if (
+		defined( 'CLD_ANALYTICS_PASSTHROUGH' ) && CLD_ANALYTICS_PASSTHROUGH
+		&& false !== strpos( $url, 'analytics-api.cloudinary.com/wp_plugin_event' )
+	) {
+		return $preempt;
+	}
+
 	return array(
 		'headers'  => array(),
 		'body'     => '',

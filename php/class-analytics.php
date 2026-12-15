@@ -65,6 +65,8 @@ class Analytics {
 		add_action( 'admin_enqueue_scripts', array( $this, 'enqueue_script_data' ) );
 		add_action( 'admin_init', array( $this, 'maybe_send_smoke_event' ) );
 		add_action( 'admin_init', array( $this, 'maybe_send_pending_activation' ) );
+		add_action( 'admin_init', array( $this, 'maybe_send_feature_snapshot' ) );
+		add_action( 'admin_init', array( $this, 'maybe_mark_ever_connected' ) );
 		add_action( 'cloudinary_uploaded_asset', array( $this, 'maybe_first_api_consumption' ), 10, 2 );
 	}
 
@@ -76,33 +78,320 @@ class Analytics {
 	const FIRST_API_FLAG     = '_cloudinary_first_api_emitted';
 
 	/**
+	 * Option key marking that the site has connected to Cloudinary at least
+	 * once. Kept through disconnects and deactivation; removed by the
+	 * plugin's uninstall clean-up.
+	 */
+	const EVER_CONNECTED = '_cloudinary_ever_connected';
+
+	/**
+	 * Option key holding the plugin version last installed or activated, which
+	 * the next activation compares against. Unlike `db_version`, the schema
+	 * version, it follows downgrades too.
+	 */
+	const INSTALLED_VERSION = '_cloudinary_installed_version';
+
+	/**
+	 * Option key marking the feature-config snapshot as sent (per cloud_name).
+	 */
+	const FEATURE_SNAPSHOT_FLAG = '_cloudinary_feature_snapshot_emitted';
+
+	/**
+	 * Allowlist of feature settings whose values may be emitted, per settings
+	 * page, mapped to how each value is normalised before it leaves the site.
+	 *
+	 * Anything not listed here is never sent as a value. Free-text fields are
+	 * reduced to a presence boolean, since they can hold public IDs, overlay
+	 * text or URLs.
+	 *
+	 * - bool:       `on`/`off` toggle → true/false.
+	 * - int:        numeric field → int.
+	 * - enum:       select/radio → the value when it is one of the setting's
+	 *               own options, `other` when it isn't.
+	 * - css_length: free-text CSS length → the length, lowercased, or dropped
+	 *               when it is anything else.
+	 * - presence:   free text → whether it is non-empty.
+	 * - crops:      per-size crop map → number of sizes with a custom crop.
+	 * - derived:    not sent as stored; get_feature_snapshot() works the value
+	 *               out from other settings.
+	 */
+	const FEATURE_SETTINGS = array(
+		'image_settings' => array(
+			'image_delivery'     => 'bool',
+			'image_optimization' => 'bool',
+			'image_format'       => 'enum',
+			'image_quality'      => 'enum',
+			'image_freeform'     => 'presence',
+			'svg_support'        => 'bool',
+			'crop_sizes'         => 'crops',
+		),
+		'lazy_loading'   => array(
+			'use_lazy_load'    => 'bool',
+			'lazy_threshold'   => 'css_length',
+			'lazy_placeholder' => 'enum',
+			'lazy_animate'     => 'bool',
+			'dpr'              => 'enum',
+		),
+		'responsive'     => array(
+			'enable_breakpoints' => 'bool',
+			'pixel_step'         => 'int',
+			'breakpoints'        => 'derived',
+			'max_width'          => 'int',
+			'min_width'          => 'int',
+		),
+		'video_settings' => array(
+			'video_delivery'          => 'bool',
+			'video_player'            => 'enum',
+			'adaptive_streaming'      => 'bool',
+			'adaptive_streaming_mode' => 'enum',
+			'video_controls'          => 'bool',
+			'video_loop'              => 'bool',
+			'video_autoplay_mode'     => 'enum',
+			'video_optimization'      => 'bool',
+			'video_format'            => 'enum',
+			'video_quality'           => 'enum',
+			'video_freeform'          => 'presence',
+		),
+	);
+
+	/**
+	 * Normalises a feature setting value for emission.
+	 *
+	 * @param string $page  The settings page slug the setting belongs to.
+	 * @param string $key   The setting slug.
+	 * @param mixed  $value The raw setting value.
+	 *
+	 * @return bool|int|string|null The normalised value, or null when the
+	 *                              setting is not allowlisted for that page or
+	 *                              its value is missing or unusable.
+	 */
+	public function normalize_feature_value( $page, $key, $value ) {
+		if ( ! isset( self::FEATURE_SETTINGS[ $page ][ $key ] ) || null === $value ) {
+			return null;
+		}
+
+		switch ( self::FEATURE_SETTINGS[ $page ][ $key ] ) {
+			case 'bool':
+				return 'on' === $value || true === $value;
+			case 'int':
+				return is_numeric( $value ) ? (int) $value : null;
+			case 'css_length':
+				$value = is_string( $value ) ? trim( $value ) : '';
+
+				$value = strtolower( $value );
+
+				return preg_match( '/^\d+(\.\d+)?(px|%|r?em|vh|vw)?$/', $value ) ? $value : null;
+			case 'presence':
+				return is_string( $value ) && '' !== trim( $value );
+			case 'crops':
+				// Each size maps to '' (default crop), '--' (crop disabled) or
+				// a custom transformation string.
+				if ( ! is_array( $value ) ) {
+					return 0;
+				}
+
+				return count(
+					array_filter(
+						$value,
+						static function ( $crop ) {
+							return is_string( $crop ) && '' !== trim( $crop ) && '--' !== $crop;
+						}
+					)
+				);
+			case 'enum':
+				// Select and radio values are only sanitised as text, and
+				// filters can return anything, so only known options are sent.
+				if ( ! is_scalar( $value ) ) {
+					return null;
+				}
+				$options = $this->plugin->settings->get_setting( $key )->get_param( 'options' );
+
+				return is_array( $options ) && array_key_exists( (string) $value, $options ) ? (string) $value : 'other';
+			default:
+				return null;
+		}
+	}
+
+	/**
+	 * Emits the one-time `feature_config_snapshot` adoption baseline.
+	 *
+	 * Captures the full state of the delivery features, including those left
+	 * at their defaults, for sites that never save their settings. Sent on the
+	 * first admin page load by an administrator once the site is connected,
+	 * then again whenever the connected cloud_name changes (only the last one
+	 * is kept, so switching A → B → A sends three). That covers wizard
+	 * setups, sites connected through the `CLOUDINARY_CONNECTION_STRING`
+	 * constant, existing installs upgrading to this version, and account
+	 * switches.
+	 *
+	 * The `trigger` param tells the two cases apart:
+	 *
+	 * - `setup`:   the site was installed, or seen unconnected, by a version
+	 *              that sends the snapshot, then connected (or switched
+	 *              account). The flag holds an empty string until then.
+	 * - `upgrade`: the site was already connected the first time a version
+	 *              that sends the snapshot ran, so the flag was never set.
+	 *
+	 * A site connected through the constant before any admin page loads is
+	 * only recognised as a setup on a fresh install. Subsites of a network
+	 * activation report `upgrade` instead. So can a site whose
+	 * unconnected admin load writes the "not set up" marker while another
+	 * admin load, already connected, is claiming the send: that request
+	 * cached the flag as missing, so its add_option() overwrites the marker.
+	 *
+	 * @return void
+	 */
+	public function maybe_send_feature_snapshot() {
+		// `admin_init` also runs for admin-ajax requests, including logged-out
+		// ones, and for non-admin users visiting their profile.
+		if ( wp_doing_ajax() || ! Utils::user_can( 'analytics', 'manage_options' ) ) {
+			return;
+		}
+
+		// Autoloaded, so once the flag is stored this check costs no query.
+		// It isn't stored while a connected site has analytics disabled, so
+		// the snapshot is still sent with the right trigger once they are
+		// enabled: each admin load then runs one option query.
+		$sent = get_option( self::FEATURE_SNAPSHOT_FLAG );
+
+		$connect = $this->plugin->get_component( 'connect' );
+		$cloud   = $connect && $connect->is_connected() ? (string) $connect->get_cloud_name() : '';
+		if ( '' === $cloud ) {
+			if ( false === $sent ) {
+				// Remembers the site as not yet set up, so connecting it later
+				// counts as a setup rather than an upgrade.
+				add_option( self::FEATURE_SNAPSHOT_FLAG, '', '', true );
+			}
+			return;
+		}
+
+		if ( $sent === $cloud || ! $this->is_enabled() ) {
+			return;
+		}
+
+		// Only one of several concurrent requests sends: add_option() upserts
+		// and update_option() updates, and a request writing the same cloud
+		// name as an earlier one changes no row, so it gets false back.
+		$claimed = false === $sent
+			? add_option( self::FEATURE_SNAPSHOT_FLAG, $cloud, '', true )
+			: update_option( self::FEATURE_SNAPSHOT_FLAG, $cloud, true );
+		if ( ! $claimed ) {
+			return;
+		}
+
+		$params            = $this->get_feature_snapshot();
+		$params['trigger'] = false === $sent ? 'upgrade' : 'setup';
+
+		$this->track( 'feature_config_snapshot', 'features', null, $params );
+	}
+
+	/**
+	 * Reads the current, normalised value of every allowlisted feature setting.
+	 *
+	 * @return array
+	 */
+	public function get_feature_snapshot() {
+		$snapshot = array();
+		foreach ( self::FEATURE_SETTINGS as $page => $settings ) {
+			foreach ( array_keys( $settings ) as $key ) {
+				$value = $this->normalize_feature_value( $page, $key, $this->plugin->settings->get_value( $key ) );
+				if ( null !== $value ) {
+					$snapshot[ $key ] = $value;
+				}
+			}
+		}
+
+		// "Max images" is only ever what the settings page derives from the
+		// other responsive fields, and is stored only once that page is saved.
+		$snapshot['breakpoints'] = $this->get_breakpoint_count();
+
+		return $snapshot;
+	}
+
+	/**
+	 * Counts the responsive image widths, as the settings page shows them in
+	 * "Max images" (see `breakpoints-preview.js`): from the max width down to
+	 * the min width, one image per breakpoint distance.
+	 *
+	 * @return int
+	 */
+	public function get_breakpoint_count() {
+		$settings = $this->plugin->settings;
+		$max      = (int) $settings->get_value( 'max_width' );
+		$min      = (int) $settings->get_value( 'min_width' );
+		$step     = (int) $settings->get_value( 'pixel_step' );
+
+		// The same fallbacks as the settings page.
+		if ( $max < 1 ) {
+			$max = (int) $this->plugin->get_component( 'media' )->default_max_width();
+		}
+		if ( $min < 1 ) {
+			$min = 100;
+		}
+		if ( $step < 1 ) {
+			$step = 50;
+		}
+
+		return $max < $min ? 1 : 1 + (int) floor( ( $max - $min ) / $step );
+	}
+
+	/**
 	 * Records the activation type on plugin activation (funnel step 1).
 	 *
-	 * Runs from the activation hook (`Utils::install`). Detects fresh install /
-	 * reactivation / upgrade / downgrade from the persisted install marker
-	 * (`db_version`) vs. the current version, then stashes a transient that the
-	 * next admin load turns into a `plugin_activated` event — by which point the
-	 * full mandatory params and `session_id` are available.
+	 * Runs from `Utils::install`, which both the activation hook and the
+	 * `cloudinary_version_upgrade` action call: the latter is how a normal
+	 * update, which doesn't fire the activation hook, is reported as an
+	 * upgrade. Detects the activation type, then stashes a transient that the
+	 * next admin load turns into a `plugin_activated` event — by which point
+	 * the full mandatory params and `session_id` are available.
+	 *
+	 * The type compares the current version against the one last recorded
+	 * here, or, on sites that haven't recorded one yet, `db_version`:
+	 *
+	 * - `upgrade` / `downgrade`: the recorded version is older / newer.
+	 * - `reactivation`: same version, and the site has connected to
+	 *   Cloudinary before.
+	 * - `fresh_install`: anything else. The recorded version survives
+	 *   deactivation and deleting the plugin from the Plugins screen, so a
+	 *   site that never connected is a new user even when it has one.
+	 *
+	 * On a network activation the hook runs once, for the main site, so the
+	 * type reflects the main site only.
 	 *
 	 * @return void
 	 */
 	public static function stash_activation() {
 		try {
-			$current    = get_plugin_instance()->version;
-			$db_version = get_option( Sync::META_KEYS['db_version'] );
+			$current        = get_plugin_instance()->version;
+			$installed      = get_option( self::INSTALLED_VERSION );
+			$ever_connected = self::has_ever_connected();
 
-			if ( empty( $db_version ) ) {
+			if ( empty( $installed ) ) {
+				// Sites from before the version was recorded here.
+				$installed = get_option( Sync::META_KEYS['db_version'] );
+			}
+
+			if ( empty( $installed ) ) {
 				$type     = 'fresh_install';
 				$previous = null;
-			} elseif ( version_compare( $db_version, $current, '<' ) ) {
+			} elseif ( version_compare( $installed, $current, '<' ) ) {
 				$type     = 'upgrade';
-				$previous = $db_version;
-			} elseif ( version_compare( $db_version, $current, '>' ) ) {
+				$previous = $installed;
+			} elseif ( version_compare( $installed, $current, '>' ) ) {
 				$type     = 'downgrade';
-				$previous = $db_version;
-			} else {
+				$previous = $installed;
+			} elseif ( $ever_connected ) {
 				$type     = 'reactivation';
-				$previous = $db_version;
+				$previous = $installed;
+			} else {
+				$type     = 'fresh_install';
+				$previous = null;
+			}
+
+			if ( 'fresh_install' === $type ) {
+				// A fresh install's first feature snapshot is a setup, even
+				// when it is connected through the constant from the start.
+				add_option( self::FEATURE_SNAPSHOT_FLAG, '', '', true );
 			}
 
 			$days_since_last_active = null;
@@ -120,13 +409,62 @@ class Analytics {
 					'previous_version'       => $previous,
 					'new_version'            => $current,
 					'days_since_last_active' => $days_since_last_active,
+					'ever_connected'         => $ever_connected,
 				),
 				HOUR_IN_SECONDS
 			);
+
+			// Only read on the next activation.
+			update_option( self::INSTALLED_VERSION, $current, false );
 		} catch ( \Throwable $e ) {
 			// Fail silent: activation must never break.
 			return;
 		}
+	}
+
+	/**
+	 * Whether the site has connected to Cloudinary at least once.
+	 *
+	 * Runs from the activation hook, before the components are set up, so it
+	 * only reads options and constants. Besides the marker, it accepts the
+	 * signs a site that connected before the marker existed can leave, and
+	 * which survive a disconnect where noted:
+	 *
+	 * - a stored connection signature (removed on disconnect);
+	 * - the cloud name the feature snapshot or first upload was sent for
+	 *   (kept on disconnect);
+	 * - the `CLOUDINARY_CONNECTION_STRING` constant, whose connection is
+	 *   never stored.
+	 *
+	 * @return bool
+	 */
+	public static function has_ever_connected() {
+		return (bool) get_option( self::EVER_CONNECTED )
+			|| defined( 'CLOUDINARY_CONNECTION_STRING' )
+			|| (bool) get_option( Connect::META_KEYS['signature'] )
+			|| (bool) get_option( self::FEATURE_SNAPSHOT_FLAG )
+			|| (bool) get_option( self::FIRST_API_FLAG );
+	}
+
+	/**
+	 * Records that the site has connected to Cloudinary, so that a later
+	 * reactivation is told apart from a new user's install.
+	 *
+	 * Runs on every admin load, independently of the analytics switch, since
+	 * nothing leaves the site. The connection state is already in memory and
+	 * the marker is autoloaded once stored, so this costs at most one query,
+	 * once per site: on the first connected load, while the marker is
+	 * missing.
+	 *
+	 * @return void
+	 */
+	public function maybe_mark_ever_connected() {
+		$connect = $this->plugin->get_component( 'connect' );
+		if ( ! $connect || ! $connect->is_connected() || get_option( self::EVER_CONNECTED ) ) {
+			return;
+		}
+
+		add_option( self::EVER_CONNECTED, 1, '', true );
 	}
 
 	/**
@@ -162,6 +500,9 @@ class Analytics {
 		}
 		if ( isset( $pending['days_since_last_active'] ) ) {
 			$params['days_since_last_active'] = $pending['days_since_last_active'];
+		}
+		if ( isset( $pending['ever_connected'] ) ) {
+			$params['ever_connected'] = (bool) $pending['ever_connected'];
 		}
 
 		$this->track( 'plugin_activated', 'activation_funnel', 1, $params );
