@@ -412,7 +412,7 @@ class WPML extends Integrations {
 			// Name the language in the admin language, not in the language of the content being edited.
 			$admin_language = apply_filters( 'wpml_get_user_admin_language', null, get_current_user_id() );
 			$language       = apply_filters( 'wpml_translated_language_name', null, $source['language'], $admin_language );
-			$language = is_string( $language ) && '' !== $language ? $language : $source['language'];
+			$language       = is_string( $language ) && '' !== $language ? $language : $source['language'];
 		}
 
 		return array(
@@ -491,7 +491,8 @@ class WPML extends Integrations {
 	 * Get the original of a new translation from the request.
 	 *
 	 * WPML opens new translations with the trid and source_lang query args (post-new.php and
-	 * edit-tags.php), and the add term form posts icl_trid and icl_translation_of.
+	 * edit-tags.php), the block editor saves them with the trid query arg, and the add term form
+	 * posts icl_trid and icl_translation_of.
 	 *
 	 * @param string $element_type The WPML element type.
 	 * @param bool   $is_term      Whether the element is a term.
@@ -503,7 +504,8 @@ class WPML extends Integrations {
 		$trid        = isset( $_GET['trid'] ) ? absint( wp_unslash( $_GET['trid'] ) ) : 0;
 		$source_lang = isset( $_GET['source_lang'] ) ? sanitize_key( wp_unslash( $_GET['source_lang'] ) ) : '';
 
-		if ( $trid && $source_lang ) {
+		// The block editor saves a new translation through the REST API with the trid, but without source_lang.
+		if ( $trid ) {
 			return $this->get_trid_original( $trid, $element_type, $source_lang );
 		}
 

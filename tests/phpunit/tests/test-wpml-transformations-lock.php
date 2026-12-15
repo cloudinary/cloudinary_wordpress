@@ -319,6 +319,29 @@ class Test_WPML_Transformations_Lock extends WP_UnitTestCase {
 	}
 
 	/**
+	 * A new post translation saved by the block editor is locked from the trid query arg alone.
+	 *
+	 * @return void
+	 */
+	public function test_new_post_translation_is_locked_from_trid_query_arg() {
+		$original        = self::factory()->post->create();
+		$new             = self::factory()->post->create();
+		$this->groups[6] = array(
+			'en' => (object) array(
+				'element_id'    => $original,
+				'language_code' => 'en',
+				'original'      => '1',
+			),
+		);
+		$_GET['trid']    = '6';
+
+		$lock = $this->post_lock( $new );
+
+		$this->assertIsArray( $lock );
+		$this->assertStringContainsString( 'post=' . $original, $lock['url'] );
+	}
+
+	/**
 	 * A new term translation is locked from the add-translation query args, before the term exists.
 	 *
 	 * @return void
