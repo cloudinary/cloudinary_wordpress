@@ -54,9 +54,9 @@ const CropSizes = {
 	buildImages( wrapper, sizeContent ) {
 		const baseURL = wrapper.dataset.base;
 		const input = sizeContent.querySelector( '.regular-text' );
-		const disable = sizeContent.querySelector( '.disable-toggle' );
+		const enable = sizeContent.querySelector( '.enable-toggle' );
 
-		if ( ! input || ! disable ) {
+		if ( ! input || ! enable ) {
 			return;
 		}
 
@@ -69,7 +69,7 @@ const CropSizes = {
 			const size = image.dataset.size;
 			const file = image.dataset.file;
 
-			if ( ! disable.checked ) {
+			if ( enable.checked ) {
 				input.disabled = false;
 				image.src = `${ baseURL }/${ size },${ crop }/${ file }`;
 			} else {
@@ -99,11 +99,11 @@ const CropSizes = {
 			input.bound = true;
 		}
 
-		if ( ! disable.bound ) {
-			disable.addEventListener( 'change', () => {
+		if ( ! enable.bound ) {
+			enable.addEventListener( 'change', () => {
 				this.buildImages( wrapper, sizeContent );
 			} );
-			disable.bound = true;
+			enable.bound = true;
 		}
 
 		// Bind reset button
