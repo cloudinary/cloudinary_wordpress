@@ -182,7 +182,7 @@ class Crops extends Select {
 				$images_container['children'][ 'image-' . $index ] = $image_wrapper;
 			}
 
-			// Create single input field with disable checkbox.
+			// Create single input field with enable toggle.
 			$size_key = $details['width'] . 'x' . $details['height'];
 			if ( empty( $value[ $size_key ] ) ) {
 				$value[ $size_key ] = '';
@@ -255,7 +255,16 @@ class Crops extends Select {
 			'crop-size-inputs',
 		);
 
-		// Disable toggle control.
+		$is_enabled = '--' !== $value;
+
+		// Fallback value submitted when the size is disabled. The text input comes after it with the
+		// same name, so when enabled its value takes precedence; when disabled it is not submitted.
+		$disabled_value                        = $this->get_part( 'input' );
+		$disabled_value['attributes']['type']  = 'hidden';
+		$disabled_value['attributes']['name']  = $name;
+		$disabled_value['attributes']['value'] = '--';
+
+		// Enable toggle control.
 		$control                          = $this->get_part( 'label' );
 		$control['attributes']['class'][] = 'cld-input-on-off-control';
 		$control['attributes']['class'][] = 'medium';
@@ -263,12 +272,10 @@ class Crops extends Select {
 
 		$check                          = $this->get_part( 'input' );
 		$check['attributes']['type']    = 'checkbox';
-		$check['attributes']['name']    = $name;
 		$check['attributes']['id']      = $name;
-		$check['attributes']['value']   = '--';
-		$check['attributes']['class'][] = 'disable-toggle';
-		$check['attributes']['title']   = __( 'Disable gravity and crops', 'cloudinary' );
-		if ( '--' === $value ) {
+		$check['attributes']['class'][] = 'enable-toggle';
+		$check['attributes']['title']   = __( 'Enable gravity and crops', 'cloudinary' );
+		if ( $is_enabled ) {
 			$check['attributes']['checked'] = 'checked';
 		}
 
@@ -281,13 +288,16 @@ class Crops extends Select {
 
 		$label                        = $this->get_part( 'span' );
 		$label['attributes']['class'] = 'cld-input-on-off-control-label';
-		$label['content']             = __( 'Disable', 'cloudinary' );
+		$label['content']             = __( 'Enabled', 'cloudinary' );
 
 		$input                          = $this->get_part( 'input' );
 		$input['attributes']['type']    = 'text';
 		$input['attributes']['name']    = $name;
-		$input['attributes']['value']   = '--' !== $value ? $value : '';
+		$input['attributes']['value']   = $is_enabled ? $value : '';
 		$input['attributes']['class'][] = 'regular-text';
+		if ( ! $is_enabled ) {
+			$input['attributes']['disabled'] = 'disabled';
+		}
 
 		$clear_button                          = $this->get_part( 'button' );
 		$clear_button['attributes']['type']    = 'button';
@@ -296,10 +306,11 @@ class Crops extends Select {
 		$clear_button['attributes']['title']   = __( 'Reset input', 'cloudinary' );
 		$clear_button['content']               = Utils::get_inline_svg( 'css/images/undo.svg', false ) . '<span>' . __( 'Reset', 'cloudinary' ) . '</span>';
 
-		$wrapper['children']['input']   = $input;
-		$wrapper['children']['button']  = $clear_button;
-		$wrapper['children']['control'] = $control;
-		$wrapper['children']['label']   = $label;
+		$wrapper['children']['disabled_value'] = $disabled_value;
+		$wrapper['children']['input']          = $input;
+		$wrapper['children']['button']         = $clear_button;
+		$wrapper['children']['control']        = $control;
+		$wrapper['children']['label']          = $label;
 
 		return $wrapper;
 	}
