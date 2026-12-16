@@ -347,7 +347,7 @@ class Api {
 		$args     = wp_parse_args( array_filter( $args ), $defaults );
 
 		// check for version.
-		if ( ! empty( $args['version'] ) && is_numeric( $args['version'] ) ) {
+		if ( is_numeric( $args['version'] ) ) {
 			$args['version'] = 'v' . $args['version'];
 		}
 
