@@ -215,6 +215,25 @@ class Cache_Point {
 	}
 
 	/**
+	 * Get all meta data for a cache item, keyed by meta key with flat values.
+	 *
+	 * Equivalent to get_post_meta( $object_id ) for cache items, as the
+	 * get_post_metadata filter returns the stored values directly rather than
+	 * wrapped in arrays like core does.
+	 *
+	 * @param int $object_id The post ID.
+	 *
+	 * @return array<string, mixed>
+	 */
+	public function get_all_meta( $object_id ) {
+		if ( self::POST_TYPE_SLUG !== get_post_type( $object_id ) ) {
+			return array();
+		}
+
+		return (array) $this->get_meta_cache( $object_id );
+	}
+
+	/**
 	 * Get meta data for a cache point.
 	 *
 	 * @param int $object_id The post ID.
@@ -563,7 +582,7 @@ class Cache_Point {
 		$posts = new \WP_Query( $args );
 		$items = array();
 		foreach ( $posts->get_posts() as $post ) {
-			$meta = get_post_meta( $post->ID );
+			$meta = $this->get_all_meta( $post->ID );
 
 			$has = array_intersect_key( $meta[ self::META_KEYS['cached_urls'] ], $cached_items );
 			if ( empty( $has ) ) {
@@ -854,7 +873,7 @@ class Cache_Point {
 			$all         = $posts->get_posts();
 			$found_posts = array();
 			foreach ( $all as $index => $post ) {
-				$meta     = get_post_meta( $post->ID );
+				$meta     = $this->get_all_meta( $post->ID );
 				$excludes = get_post_meta( $post->post_parent, self::META_KEYS['excluded_urls'], true );
 				if ( in_array( $meta[ self::META_KEYS['base_url'] ], $excludes, true ) ) {
 					// Add it as local, since this is being ignored.

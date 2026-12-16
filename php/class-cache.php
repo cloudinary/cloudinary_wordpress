@@ -281,7 +281,7 @@ class Cache extends Settings_Component implements Setup {
 			if ( Cache_Point::POST_TYPE_SLUG !== $post->post_type ) {
 				continue;
 			}
-			$meta        = get_post_meta( $post_id );
+			$meta        = $this->cache_point->get_all_meta( $post_id );
 			$cached_urls = get_post_meta( $post->post_parent, Cache_Point::META_KEYS['cached_urls'], true );
 			if ( empty( $cached_urls ) ) {
 				$cached_urls = array();
@@ -432,7 +432,7 @@ class Cache extends Settings_Component implements Setup {
 		foreach ( $ids as $id ) {
 			$item         = get_post( $id );
 			$cached_items = get_post_meta( $item->post_parent, Cache_Point::META_KEYS['cached_urls'], true );
-			$item_meta    = get_post_meta( $id );
+			$item_meta    = $this->cache_point->get_all_meta( $id );
 			if ( 'delete' === $state ) {
 				if ( isset( $cached_items[ $item_meta[ Cache_Point::META_KEYS['base_url'] ] ] ) ) {
 					unset( $cached_items[ $item_meta[ Cache_Point::META_KEYS['base_url'] ] ] );
