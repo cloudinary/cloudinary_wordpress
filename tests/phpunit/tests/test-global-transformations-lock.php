@@ -227,7 +227,7 @@ class Test_Global_Transformations_Lock extends WP_UnitTestCase {
 	}
 
 	/**
-	 * Build a REST request that sends the featured image flag.
+	 * Build a REST request that sends the featured image flag and other meta.
 	 *
 	 * @param bool $value The sent value.
 	 *
@@ -235,61 +235,71 @@ class Test_Global_Transformations_Lock extends WP_UnitTestCase {
 	 */
 	protected function rest_request( $value ) {
 		$request = new WP_REST_Request( 'POST', '/wp/v2/posts/1' );
-		$request->set_param( 'meta', array( Global_Transformations::META_FEATURED_IMAGE_KEY => $value ) );
+		$request->set_param(
+			'meta',
+			array(
+				Global_Transformations::META_FEATURED_IMAGE_KEY => $value,
+				'other'                                         => 'kept',
+			)
+		);
 
 		return $request;
 	}
 
 	/**
-	 * A locked translation without a stored flag accepts the default value the block editor sends.
+	 * On a locked post, the flag is dropped from the request, so the rest of the post still saves.
 	 *
 	 * @return void
 	 */
-	public function test_rest_same_value_on_locked_post_passes() {
+	public function test_rest_flag_on_locked_post_is_dropped() {
 		$prepared = (object) array( 'ID' => self::factory()->post->create() );
+		$request  = $this->rest_request( true );
 		$this->lock();
 
-		$this->assertSame( $prepared, $this->global_transformations->rest_lock_featured_overwrite( $prepared, $this->rest_request( false ) ) );
+		$this->assertSame( $prepared, $this->global_transformations->rest_lock_featured_overwrite( $prepared, $request ) );
+		$this->assertSame( array( 'other' => 'kept' ), $request->get_param( 'meta' ) );
 	}
 
 	/**
-	 * A locked translation keeps its stored value when it is sent again.
+	 * Without a lock, the flag is kept.
 	 *
 	 * @return void
 	 */
-	public function test_rest_same_stored_value_on_locked_post_passes() {
+	public function test_rest_flag_without_lock_is_kept() {
 		$prepared = (object) array( 'ID' => self::factory()->post->create() );
-		update_post_meta( $prepared->ID, Global_Transformations::META_FEATURED_IMAGE_KEY, true );
-		$this->lock();
+		$request  = $this->rest_request( true );
 
-		$this->assertSame( $prepared, $this->global_transformations->rest_lock_featured_overwrite( $prepared, $this->rest_request( true ) ) );
+		$this->assertSame( $prepared, $this->global_transformations->rest_lock_featured_overwrite( $prepared, $request ) );
+		$this->assertTrue( $request->get_param( 'meta' )[ Global_Transformations::META_FEATURED_IMAGE_KEY ] );
 	}
 
 	/**
-	 * A change on a locked translation is rejected.
+	 * An out of date flag on a locked post doesn't change the stored value, and the post saves.
+	 *
+	 * The block editor of a translation can hold an old value when the original changed while it
+	 * was open.
 	 *
 	 * @return void
 	 */
-	public function test_rest_changed_value_on_locked_post_is_rejected() {
-		$prepared = (object) array( 'ID' => self::factory()->post->create() );
+	public function test_rest_save_of_locked_post_keeps_stored_flag() {
+		$post_id = self::factory()->post->create( array( 'post_title' => 'Before' ) );
+		update_post_meta( $post_id, Global_Transformations::META_FEATURED_IMAGE_KEY, true );
+		wp_set_current_user( self::factory()->user->create( array( 'role' => 'administrator' ) ) );
+		$this->global_transformations->register_rest_lock();
 		$this->lock();
 
-		$result = $this->global_transformations->rest_lock_featured_overwrite( $prepared, $this->rest_request( true ) );
+		$request = new WP_REST_Request( 'POST', '/wp/v2/posts/' . $post_id );
+		$request->set_body_params(
+			array(
+				'title' => 'After',
+				'meta'  => array( Global_Transformations::META_FEATURED_IMAGE_KEY => false ),
+			)
+		);
+		$response = rest_get_server()->dispatch( $request );
 
-		$this->assertWPError( $result );
-		$this->assertSame( 'rest_cannot_update', $result->get_error_code() );
-		$this->assertSame( rest_authorization_required_code(), $result->get_error_data()['status'] );
-	}
-
-	/**
-	 * A change without a lock passes.
-	 *
-	 * @return void
-	 */
-	public function test_rest_changed_value_without_lock_passes() {
-		$prepared = (object) array( 'ID' => self::factory()->post->create() );
-
-		$this->assertSame( $prepared, $this->global_transformations->rest_lock_featured_overwrite( $prepared, $this->rest_request( true ) ) );
+		$this->assertSame( 200, $response->get_status() );
+		$this->assertSame( 'After', get_post( $post_id )->post_title );
+		$this->assertSame( '1', get_post_meta( $post_id, Global_Transformations::META_FEATURED_IMAGE_KEY, true ) );
 	}
 
 	/**

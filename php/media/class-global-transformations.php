@@ -190,7 +190,7 @@ class Global_Transformations {
 		 * translation that gets them from its original.
 		 *
 		 * @hook  cloudinary_transformations_lock
-		 * @since 3.4.0
+		 * @since 3.4.1
 		 *
 		 * @param array|null $lock        Null when the transformations are editable. An array with the 'url' to edit the values and their 'language' when locked.
 		 * @param string     $object_type The object type, 'post' or 'term'.
@@ -616,7 +616,7 @@ class Global_Transformations {
 			$out[] = '<p class="cld-tax-order-locked">' . $this->get_lock_notice( $lock ) . '</p>';
 			$out[] = '<ul class="cld-tax-order-list">';
 		} else {
-			$out[] = '<p style="font-size: 12px; font-style: normal; color: rgb( 117, 117, 117 );">' . esc_html__( 'If you placed custom transformations on these terms you may order them below. ', 'cloudinary' ) . '</li>';
+			$out[] = '<p style="font-size: 12px; font-style: normal; color: rgb( 117, 117, 117 );">' . esc_html__( 'If you placed custom transformations on these terms you may order them below. ', 'cloudinary' ) . '</p>';
 			$out[] = '<ul class="cld-tax-order-list" id="cld-tax-items">';
 		}
 		$out[] = '<li class="cld-tax-order-list-item no-items">' . esc_html__( 'No terms added', 'cloudinary' ) . '</li>';
@@ -896,10 +896,11 @@ class Global_Transformations {
 	}
 
 	/**
-	 * Reject a REST change of the featured image overwrite flag on a post with locked transformations.
+	 * Skip a REST write of the featured image overwrite flag on a post with locked transformations.
 	 *
-	 * The block editor sends all the registered meta when it saves a post, so a request that keeps
-	 * the stored value is allowed.
+	 * The flag is removed from the request, so the rest of the post is still saved, like the
+	 * classic editor save. The block editor sends all the registered meta, and its value can be
+	 * out of date when the original changed while the post was open.
 	 *
 	 * @param \stdClass|\WP_Error $prepared_post The prepared post.
 	 * @param \WP_REST_Request    $request       The request.
@@ -916,29 +917,12 @@ class Global_Transformations {
 			return $prepared_post;
 		}
 
-		$post_id = (int) $prepared_post->ID;
-		if ( ! $this->get_post_lock( $post_id, array( self::META_FEATURED_IMAGE_KEY ) ) ) {
-			return $prepared_post;
+		if ( $this->get_post_lock( (int) $prepared_post->ID, array( self::META_FEATURED_IMAGE_KEY ) ) ) {
+			unset( $meta[ self::META_FEATURED_IMAGE_KEY ] );
+			$request->set_param( 'meta', $meta );
 		}
 
-		$sent   = rest_sanitize_boolean( $meta[ self::META_FEATURED_IMAGE_KEY ] );
-		$stored = rest_sanitize_boolean( get_post_meta( $post_id, self::META_FEATURED_IMAGE_KEY, true ) );
-		if ( $sent === $stored ) {
-			return $prepared_post;
-		}
-
-		return new \WP_Error(
-			'rest_cannot_update',
-			sprintf(
-				/* translators: %s: Custom field key. */
-				__( 'Sorry, you are not allowed to edit the %s custom field.', 'cloudinary' ),
-				self::META_FEATURED_IMAGE_KEY
-			),
-			array(
-				'key'    => self::META_FEATURED_IMAGE_KEY,
-				'status' => rest_authorization_required_code(),
-			)
-		);
+		return $prepared_post;
 	}
 
 	/**
