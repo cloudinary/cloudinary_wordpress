@@ -110,10 +110,13 @@ class Global_Transformations {
 
 	/**
 	 * Add fields to Add taxonomy term screen.
+	 *
+	 * @param string $taxonomy The taxonomy slug.
 	 */
-	public function add_taxonomy_fields() {
+	public function add_taxonomy_fields( $taxonomy = '' ) {
 		$template_file = $this->media->plugin->template_path . 'taxonomy-transformation-fields.php';
 		if ( file_exists( $template_file ) ) {
+			$lock = $this->get_lock( 'term', 0, (string) $taxonomy, $this->get_term_meta_keys() );
 			// Initialise the settings to be within the terms context, and not contain or alter the global setting value.
 			$this->init_term_transformations();
 			include $template_file; // phpcs:ignore
@@ -122,14 +125,146 @@ class Global_Transformations {
 
 	/**
 	 * Add fields to Edit taxonomy term screen.
+	 *
+	 * @param \WP_Term|null $term The term being edited.
 	 */
-	public function edit_taxonomy_fields() {
+	public function edit_taxonomy_fields( $term = null ) {
 		$template_file = $this->media->plugin->template_path . 'taxonomy-term-transformation-fields.php';
 		if ( file_exists( $template_file ) ) {
+			$lock = null;
+			if ( $term instanceof \WP_Term ) {
+				$lock = $this->get_lock( 'term', $term->term_id, $term->taxonomy, $this->get_term_meta_keys() );
+			}
 			// Initialise the settings to be within the terms context, and not contain or alter the global setting value.
 			$this->init_term_transformations();
 			include $template_file; // phpcs:ignore
 		}
+	}
+
+	/**
+	 * Get the meta keys of the term transformations.
+	 *
+	 * @return string[]
+	 */
+	public function get_term_meta_keys() {
+		$meta_keys = array();
+		foreach ( $this->taxonomy_fields as $set ) {
+			foreach ( $set as $setting ) {
+				$meta_keys[] = self::META_ORDER_KEY . '_' . $setting->get_param( 'slug' );
+			}
+		}
+
+		return $meta_keys;
+	}
+
+	/**
+	 * Get the meta keys of the post's term transformations ordering.
+	 *
+	 * @return string[]
+	 */
+	public static function get_terms_order_meta_keys() {
+		return array(
+			self::META_ORDER_KEY . '_terms',
+			self::META_APPLY_KEY . '_terms',
+		);
+	}
+
+	/**
+	 * Get the lock of the transformations of a post or a term.
+	 *
+	 * Locked transformations get their values from somewhere else, e.g. from the original of a
+	 * translation, so they are shown read-only and are not saved.
+	 *
+	 * @param string   $object_type The object type, 'post' or 'term'.
+	 * @param int      $object_id   The post ID or the term ID. 0 when the term isn't created yet.
+	 * @param string   $subtype     The post type or the taxonomy.
+	 * @param string[] $meta_keys   The meta keys of the transformations.
+	 *
+	 * @return array{url: string, language: string}|null Null when the transformations are editable.
+	 */
+	public function get_lock( $object_type, $object_id, $subtype, array $meta_keys ) {
+		/**
+		 * Filter the lock of the Cloudinary transformations of a post or a term.
+		 *
+		 * Return an array to show the transformations read-only and skip saving them, e.g. on a
+		 * translation that gets them from its original.
+		 *
+		 * @hook  cloudinary_transformations_lock
+		 * @since 3.4.1
+		 *
+		 * @param array|null $lock        Null when the transformations are editable. An array with the 'url' to edit the values and their 'language' when locked.
+		 * @param string     $object_type The object type, 'post' or 'term'.
+		 * @param int        $object_id   The post ID or the term ID. 0 when the term isn't created yet.
+		 * @param string     $subtype     The post type or the taxonomy.
+		 * @param string[]   $meta_keys   The meta keys of the transformations.
+		 *
+		 * @return array|null
+		 */
+		$lock = apply_filters( 'cloudinary_transformations_lock', null, $object_type, (int) $object_id, (string) $subtype, $meta_keys );
+
+		if ( ! is_array( $lock ) ) {
+			return null;
+		}
+
+		return array(
+			'url'      => isset( $lock['url'] ) ? (string) $lock['url'] : '',
+			'language' => isset( $lock['language'] ) ? (string) $lock['language'] : '',
+		);
+	}
+
+	/**
+	 * Get the lock of the transformations of a post.
+	 *
+	 * @param int      $post_id   The post ID.
+	 * @param string[] $meta_keys The meta keys of the transformations.
+	 *
+	 * @return array{url: string, language: string}|null
+	 */
+	protected function get_post_lock( $post_id, array $meta_keys ) {
+		// Post meta functions write the meta of a revision to its parent, so use the lock of the parent.
+		$parent_id = wp_is_post_revision( $post_id );
+		if ( $parent_id ) {
+			$post_id = $parent_id;
+		}
+
+		$post_type = get_post_type( $post_id );
+		if ( ! $post_type ) {
+			return null;
+		}
+
+		return $this->get_lock( 'post', (int) $post_id, $post_type, $meta_keys );
+	}
+
+	/**
+	 * Get the text that explains where locked values come from.
+	 *
+	 * @param array $lock The lock.
+	 *
+	 * @return string
+	 */
+	protected function get_lock_text( $lock ) {
+		if ( ! empty( $lock['language'] ) ) {
+			// translators: The language of the original.
+			return sprintf( __( 'These values are copied from the original language (%s). Change them on the original.', 'cloudinary' ), $lock['language'] );
+		}
+
+		return __( 'These values are copied from the original language. Change them on the original.', 'cloudinary' );
+	}
+
+	/**
+	 * Get the HTML notice that explains where locked values come from.
+	 *
+	 * @param array $lock The lock.
+	 *
+	 * @return string The escaped HTML.
+	 */
+	public function get_lock_notice( $lock ) {
+		$html = esc_html( $this->get_lock_text( $lock ) );
+		if ( ! empty( $lock['url'] ) ) {
+			$html .= ' <a href="' . esc_url( $lock['url'] ) . '">' . esc_html__( 'Edit the original', 'cloudinary' ) . '</a>';
+		}
+
+		return $html;
 	}
 
 	/**
@@ -138,6 +273,11 @@ class Global_Transformations {
 	 * @param int $term_id The term ID.
 	 */
 	public function save_taxonomy_custom_meta( $term_id ) {
+		// Not get_term(), as plugins may filter it to another term, e.g. WPML to the one in the current language.
+		$term = \WP_Term::get_instance( $term_id );
+		if ( $term instanceof \WP_Term && $this->get_lock( 'term', (int) $term_id, $term->taxonomy, $this->get_term_meta_keys() ) ) {
+			return;
+		}
 
 		foreach ( $this->taxonomy_fields as $context => $set ) {
 
@@ -467,15 +607,26 @@ class Global_Transformations {
 		wp_enqueue_script( 'wp-api' );
 
 		$terms = $this->get_terms( $post->ID );
+		$lock  = $this->get_post_lock( $post->ID, self::get_terms_order_meta_keys() );
 
 		$out   = array();
 		$out[] = '<div class="cld-tax-order">';
-		$out[] = '<p style="font-size: 12px; font-style: normal; color: rgb( 117, 117, 117 );">' . esc_html__( 'If you placed custom transformations on these terms you may order them below. ', 'cloudinary' ) . '</li>';
-		$out[] = '<ul class="cld-tax-order-list" id="cld-tax-items">';
+		if ( $lock ) {
+			// Without the list ID and inputs, the ordering scripts leave the list alone and nothing is submitted.
+			$out[] = '<p class="cld-tax-order-locked">' . $this->get_lock_notice( $lock ) . '</p>';
+			$out[] = '<ul class="cld-tax-order-list">';
+		} else {
+			$out[] = '<p style="font-size: 12px; font-style: normal; color: rgb( 117, 117, 117 );">' . esc_html__( 'If you placed custom transformations on these terms you may order them below. ', 'cloudinary' ) . '</p>';
+			$out[] = '<ul class="cld-tax-order-list" id="cld-tax-items">';
+		}
 		$out[] = '<li class="cld-tax-order-list-item no-items">' . esc_html__( 'No terms added', 'cloudinary' ) . '</li>';
 		if ( ! empty( $terms ) ) {
 			foreach ( (array) $terms as $item ) {
-				$out[] = $this->make_term_sort_item( $item['value'], $item['term']->name );
+				if ( $lock ) {
+					$out[] = '<li class="cld-tax-order-list-item">' . esc_html( $item['term']->name ) . '</li>';
+				} else {
+					$out[] = $this->make_term_sort_item( $item['value'], $item['term']->name );
+				}
 			}
 		}
 		$out[] = '</ul>';
@@ -483,7 +634,7 @@ class Global_Transformations {
 		// Get apply Type.
 		if ( ! empty( $terms ) ) {
 			$type  = get_post_meta( $post->ID, self::META_APPLY_KEY . '_terms', true );
-			$out[] = '<label class="cld-tax-order-list-type"><input ' . checked( 'overwrite', $type, false ) . ' type="checkbox" value="overwrite" name="cld_apply_type" />' . esc_html__( 'Disable Cloudinary global transformations', 'cloudinary' ) . '</label>';
+			$out[] = '<label class="cld-tax-order-list-type"><input ' . checked( 'overwrite', $type, false ) . disabled( (bool) $lock, true, false ) . ' type="checkbox" value="overwrite" name="cld_apply_type" />' . esc_html__( 'Disable Cloudinary global transformations', 'cloudinary' ) . '</label>';
 		}
 
 		$out[] = '</div>';
@@ -497,6 +648,10 @@ class Global_Transformations {
 	 * @param int $post_id The post ID.
 	 */
 	public function save_taxonomy_ordering( $post_id ) {
+		if ( $this->get_post_lock( $post_id, self::get_terms_order_meta_keys() ) ) {
+			return;
+		}
+
 		$args = array(
 			'cld_tax_order'  => array(
 				'filter'  => FILTER_CALLBACK,
@@ -579,6 +734,19 @@ class Global_Transformations {
 		if ( ! empty( $attachment_id ) ) {
 			// Get the current value.
 			$field_value = get_post_meta( $post_id, self::META_FEATURED_IMAGE_KEY, true );
+			$lock        = $this->get_post_lock( $post_id, array( self::META_FEATURED_IMAGE_KEY ) );
+			if ( $lock ) {
+				// Nothing is submitted, and the notice tells where the value comes from.
+				$content .= sprintf(
+					'<p><label for="%1$s"><input type="checkbox" id="%1$s" value="1" %2$s disabled="disabled" /> %3$s</label></p><p class="description">%4$s</p>',
+					esc_attr( self::META_FEATURED_IMAGE_KEY ),
+					checked( $field_value, 1, false ),
+					esc_html__( 'Overwrite Global Transformations', 'cloudinary' ),
+					$this->get_lock_notice( $lock )
+				);
+
+				return $content;
+			}
 			// Add hidden field and checkbox to the HTML.
 			$content .= sprintf(
 				'<p><label for="%1$s"><input type="hidden" name="%1$s" value="0" /><input type="checkbox" name="%1$s" id="%1$s" value="1" %2$s /> %3$s</label></p>',
@@ -597,6 +765,10 @@ class Global_Transformations {
 	 * @param int $post_id The post ID.
 	 */
 	public function save_overwrite_transformations_featured_image( $post_id ) {
+		if ( $this->get_post_lock( $post_id, array( self::META_FEATURED_IMAGE_KEY ) ) ) {
+			return;
+		}
+
 		$field_value = filter_input( INPUT_POST, self::META_FEATURED_IMAGE_KEY, FILTER_VALIDATE_BOOLEAN );
 		if ( ! is_null( $field_value ) ) {
 			update_post_meta( $post_id, self::META_FEATURED_IMAGE_KEY, $field_value );
@@ -724,6 +896,79 @@ class Global_Transformations {
 	}
 
 	/**
+	 * Skip a REST write of the featured image overwrite flag on a post with locked transformations.
+	 *
+	 * The flag is removed from the request, so the rest of the post is still saved, like the
+	 * classic editor save. The block editor sends all the registered meta, and its value can be
+	 * out of date when the original changed while the post was open.
+	 *
+	 * @param \stdClass|\WP_Error $prepared_post The prepared post.
+	 * @param \WP_REST_Request    $request       The request.
+	 *
+	 * @return \stdClass|\WP_Error
+	 */
+	public function rest_lock_featured_overwrite( $prepared_post, $request ) {
+		if ( is_wp_error( $prepared_post ) || empty( $prepared_post->ID ) ) {
+			return $prepared_post;
+		}
+
+		$meta = $request->get_param( 'meta' );
+		if ( ! is_array( $meta ) || ! array_key_exists( self::META_FEATURED_IMAGE_KEY, $meta ) ) {
+			return $prepared_post;
+		}
+
+		if ( $this->get_post_lock( (int) $prepared_post->ID, array( self::META_FEATURED_IMAGE_KEY ) ) ) {
+			unset( $meta[ self::META_FEATURED_IMAGE_KEY ] );
+			$request->set_param( 'meta', $meta );
+		}
+
+		return $prepared_post;
+	}
+
+	/**
+	 * Register the REST check of the featured image overwrite flag for post types with thumbnails.
+	 *
+	 * @return void
+	 */
+	public function register_rest_lock() {
+		foreach ( get_post_types( array( 'show_in_rest' => true ) ) as $post_type ) {
+			if ( post_type_supports( $post_type, 'thumbnail' ) ) {
+				add_filter( "rest_pre_insert_{$post_type}", array( $this, 'rest_lock_featured_overwrite' ), 10, 2 );
+			}
+		}
+	}
+
+	/**
+	 * Pass the lock of the featured image overwrite flag to the block editor.
+	 *
+	 * @return void
+	 */
+	public function block_editor_lock() {
+		if ( ! wp_script_is( 'cloudinary-block', 'enqueued' ) ) {
+			return;
+		}
+
+		$post = get_post();
+		if ( ! $post instanceof WP_Post ) {
+			return;
+		}
+
+		$lock = $this->get_post_lock( $post->ID, array( self::META_FEATURED_IMAGE_KEY ) );
+		if ( ! $lock ) {
+			return;
+		}
+
+		$data = array(
+			'featuredOverwrite' => array(
+				'text' => $this->get_lock_text( $lock ),
+				'url'  => $lock['url'],
+				'link' => __( 'Edit the original', 'cloudinary' ),
+			),
+		);
+		wp_add_inline_script( 'cloudinary-block', 'var CLD_TRANSFORMATIONS_LOCK = ' . wp_json_encode( $data ) . ';', 'before' );
+	}
+
+	/**
 	 * Setup hooks for the filters.
 	 */
 	public function setup_hooks() {
@@ -746,6 +991,9 @@ class Global_Transformations {
 		add_action( 'save_post', array( $this, 'save_taxonomy_ordering' ), 10, 1 );
 		add_action( 'save_post', array( $this, 'save_overwrite_transformations_featured_image' ), 10, 1 );
 		add_filter( 'admin_post_thumbnail_html', array( $this, 'classic_overwrite_transformations_featured_image' ), 10, 3 );
+		add_action( 'rest_api_init', array( $this, 'register_rest_lock' ) );
+		// After the block editor script is enqueued.
+		add_action( 'enqueue_block_editor_assets', array( $this, 'block_editor_lock' ), 20 );
 
 		// Filter and action the custom column.
 		add_filter( 'manage_media_columns', array( $this, 'transformations_column' ), 11 );

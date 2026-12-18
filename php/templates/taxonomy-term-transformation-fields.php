@@ -45,17 +45,44 @@ $label = $tax_object->labels->singular_name;
 		</tr>
 	</tbody>
 	<tbody id="<?php echo esc_attr( $collapse_id ); ?>" hidden class="cloudinary-term-transformations">
-		<?php foreach ( $set as $setting ) : ?>
-			<tr class="form-field term-<?php echo esc_attr( $setting->get_slug() ); ?>-wrap">
-				<th scope="row">
-					<label for="cloudinary_<?php echo esc_attr( $setting->get_slug() ); ?>"><?php echo esc_html( $setting->get_param( 'title' ) ); ?></label>
-				</th>
-				<td>
-					<?php $setting->set_param( 'title', null ); ?>
-					<?php $setting->set_param( 'tooltip_text', null ); ?>
-					<?php $setting->get_component()->render( true ); ?>
+		<?php if ( ! empty( $lock ) ) : ?>
+			<?php // Show the values without fields, so nothing is submitted. ?>
+			<tr class="form-field">
+				<td colspan="2">
+					<p class="description cloudinary-term-transformations-locked"><?php echo $this->get_lock_notice( $lock ); // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped ?></p>
 				</td>
 			</tr>
-		<?php endforeach; ?>
+			<?php foreach ( $set as $setting ) : ?>
+				<?php
+				if ( 'text' !== $setting->get_param( 'type' ) ) {
+					continue;
+				}
+				$value = $setting->get_value();
+				?>
+				<tr class="form-field term-<?php echo esc_attr( $setting->get_slug() ); ?>-wrap">
+					<th scope="row"><?php echo esc_html( $setting->get_param( 'title' ) ); ?></th>
+					<td>
+						<?php if ( '' !== (string) $value ) : ?>
+							<code><?php echo esc_html( $value ); ?></code>
+						<?php else : ?>
+							<?php esc_html_e( 'None', 'cloudinary' ); ?>
+						<?php endif; ?>
+					</td>
+				</tr>
+			<?php endforeach; ?>
+		<?php else : ?>
+			<?php foreach ( $set as $setting ) : ?>
+				<tr class="form-field term-<?php echo esc_attr( $setting->get_slug() ); ?>-wrap">
+					<th scope="row">
+						<label for="cloudinary_<?php echo esc_attr( $setting->get_slug() ); ?>"><?php echo esc_html( $setting->get_param( 'title' ) ); ?></label>
+					</th>
+					<td>
+						<?php $setting->set_param( 'title', null ); ?>
+						<?php $setting->set_param( 'tooltip_text', null ); ?>
+						<?php $setting->get_component()->render( true ); ?>
+					</td>
+				</tr>
+			<?php endforeach; ?>
+		<?php endif; ?>
 	</tbody>
 <?php endforeach; ?>

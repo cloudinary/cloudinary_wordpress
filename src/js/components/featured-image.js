@@ -7,11 +7,37 @@ import { ToggleControl } from '@wordpress/components';
 import { withDispatch, withSelect } from '@wordpress/data';
 import { addFilter } from '@wordpress/hooks';
 
+// The lock of the flag, e.g. on a translation that gets it from its original.
+const getLock = () => window.CLD_TRANSFORMATIONS_LOCK?.featuredOverwrite;
+
+const LockHelp = ( { lock } ) => (
+	<>
+		{ lock.text }
+		{ lock.url && (
+			<>
+				{ ' ' }
+				<a href={ lock.url }>{ lock.link }</a>
+			</>
+		) }
+	</>
+);
+
+// The featured image panel of the post sidebar. Since WordPress 7.2 it uses the featured_media
+// field, which flags the featured image flow but doesn't pass a modal class.
+const isFeaturedImage = ( props ) =>
+	!! (
+		props.modalClass ||
+		props.featuredImageFlow ||
+		props.unstableFeaturedImageFlow
+	);
+
 // Set our component.
 let FeaturedTransformationsToggle = ( props ) => {
+	const lock = getLock();
+
 	return (
 		<>
-			{ props.modalClass && (
+			{ isFeaturedImage( props ) && (
 				<ToggleControl
 					label={ __(
 						'Overwrite Cloudinary Global Transformations',
@@ -20,6 +46,8 @@ let FeaturedTransformationsToggle = ( props ) => {
 					checked={ props.overwrite_featured_transformations }
 					onChange={ ( value ) => props.setOverwrite( value ) }
 					className="cloudinary-overwrite-transformations"
+					disabled={ !! lock }
+					help={ lock ? <LockHelp lock={ lock } /> : undefined }
 					__nextHasNoMarginBottom={ true }
 				/>
 			) }
@@ -38,6 +66,9 @@ FeaturedTransformationsToggle = withSelect( ( select ) => ( {
 FeaturedTransformationsToggle = withDispatch( ( dispatch ) => {
 	return {
 		setOverwrite: ( value ) => {
+			if ( getLock() ) {
+				return;
+			}
 			dispatch( 'core/editor' ).editPost( {
 				meta: { _cloudinary_featured_overwrite: value },
 			} );
