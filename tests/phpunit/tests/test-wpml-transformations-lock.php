@@ -457,18 +457,6 @@ class Test_WPML_Transformations_Lock extends WP_UnitTestCase {
 	}
 
 	/**
-	 * The opt-out filter unlocks a translation.
-	 *
-	 * @return void
-	 */
-	public function test_opt_out_filter_unlocks() {
-		list( , $translation ) = $this->make_post_pair();
-		add_filter( 'cloudinary_wpml_lock_transformations', '__return_false' );
-
-		$this->assertNull( $this->post_lock( $translation ) );
-	}
-
-	/**
 	 * A lock from another integration is kept.
 	 *
 	 * @return void

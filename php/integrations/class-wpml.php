@@ -353,7 +353,9 @@ class WPML extends Integrations {
 	 * Lock the Cloudinary transformations of a translation that WPML copies from its original.
 	 *
 	 * WPML overwrites the copied fields of a translation with the values of its original, so
-	 * changes on a translation would be lost.
+	 * changes on a translation would be lost. Only fields in WPML's "Copy" mode are locked: "Copy
+	 * once", "Translate" and "Don't translate" keep them editable, e.g. for per-language category
+	 * transformations.
 	 *
 	 * @param array|null $lock        The lock, null when the transformations are editable.
 	 * @param string     $object_type The object type, 'post' or 'term'.
@@ -368,36 +370,12 @@ class WPML extends Integrations {
 			return $lock;
 		}
 
-		$source = $this->get_translation_source( $object_type, (int) $object_id, $subtype );
-		if ( ! $source ) {
+		if ( ! $this->has_copied_field( $object_type, (array) $meta_keys ) ) {
 			return $lock;
 		}
 
-		/**
-		 * Filter whether the Cloudinary transformations of a WPML translation are locked.
-		 *
-		 * They are locked when WPML copies one of their fields from the original ("Copy" in WPML >
-		 * Settings > Custom Fields Translation). Changing the fields to "Copy once", "Translate"
-		 * or "Don't translate" in WPML unlocks them, e.g. for per-language category transformations.
-		 *
-		 * Warning: WPML still overwrites the copied fields of a translation with the values of its
-		 * original, so unlocking them with this filter while WPML copies them loses the changes
-		 * made on the translation.
-		 *
-		 * @hook    cloudinary_wpml_lock_transformations
-		 * @since   3.4.0
-		 * @default true when WPML copies one of the fields.
-		 *
-		 * @param bool     $locked      Whether the transformations are locked.
-		 * @param string   $object_type The object type, 'post' or 'term'.
-		 * @param int      $object_id   The post ID or the term ID. 0 when the term isn't created yet.
-		 * @param string[] $meta_keys   The meta keys of the transformations.
-		 *
-		 * @return bool
-		 */
-		$locked = apply_filters( 'cloudinary_wpml_lock_transformations', $this->has_copied_field( $object_type, (array) $meta_keys ), $object_type, (int) $object_id, (array) $meta_keys );
-
-		if ( ! $locked ) {
+		$source = $this->get_translation_source( $object_type, (int) $object_id, $subtype );
+		if ( ! $source ) {
 			return $lock;
 		}
 
