@@ -599,9 +599,12 @@ class Filter {
 					$disable = get_post_meta( $post->ID, Global_Transformations::META_FEATURED_IMAGE_KEY, true );
 					// Add the value to the data meta.
 					$data['meta'][ Global_Transformations::META_FEATURED_IMAGE_KEY ] = $disable;
-				} else {
+				} elseif ( is_array( $data['meta'] ) && array_key_exists( Global_Transformations::META_FEATURED_IMAGE_KEY, $data['meta'] ) ) {
 					// If the param was found, its a save edit, to update the meta data.
 					update_post_meta( $post->ID, Global_Transformations::META_FEATURED_IMAGE_KEY, (bool) $data['meta'][ Global_Transformations::META_FEATURED_IMAGE_KEY ] );
+				} elseif ( is_array( $data['meta'] ) ) {
+					// The save didn't send the flag, e.g. it's locked, so return the stored value.
+					$data['meta'][ Global_Transformations::META_FEATURED_IMAGE_KEY ] = get_post_meta( $post->ID, Global_Transformations::META_FEATURED_IMAGE_KEY, true );
 				}
 			}
 			$response->set_data( $data );
