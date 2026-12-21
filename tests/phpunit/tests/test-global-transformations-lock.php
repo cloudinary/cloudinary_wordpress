@@ -5,6 +5,7 @@
  * @package Cloudinary
  */
 
+use Cloudinary\Media\Filter;
 use Cloudinary\Media\Global_Transformations;
 
 /**
@@ -300,6 +301,95 @@ class Test_Global_Transformations_Lock extends WP_UnitTestCase {
 		$this->assertSame( 200, $response->get_status() );
 		$this->assertSame( 'After', get_post( $post_id )->post_title );
 		$this->assertSame( '1', get_post_meta( $post_id, Global_Transformations::META_FEATURED_IMAGE_KEY, true ) );
+	}
+
+	/**
+	 * A locked post of a type without custom-fields keeps its flag on a REST save.
+	 *
+	 * Without custom-fields support, the REST API doesn't save meta, so Filter::pre_filter_rest_content()
+	 * writes the flag. It must not write it when the lock removed it from the request.
+	 *
+	 * @return void
+	 */
+	public function test_rest_save_of_locked_post_without_custom_fields_keeps_stored_flag() {
+		register_post_type(
+			'cld_lock_test',
+			array(
+				'public'       => true,
+				'show_in_rest' => true,
+				'supports'     => array( 'title', 'editor', 'thumbnail' ),
+			)
+		);
+		// Build the REST server again, so it has the routes of the new post type.
+		$GLOBALS['wp_rest_server'] = null;
+		$filter                    = ( new ReflectionClass( Filter::class ) )->newInstanceWithoutConstructor();
+		add_filter( 'rest_prepare_cld_lock_test', array( $filter, 'pre_filter_rest_content' ), 10, 3 );
+
+		$post_id = self::factory()->post->create(
+			array(
+				'post_type'  => 'cld_lock_test',
+				'post_title' => 'Before',
+			)
+		);
+		update_post_meta( $post_id, Global_Transformations::META_FEATURED_IMAGE_KEY, true );
+		wp_set_current_user( self::factory()->user->create( array( 'role' => 'administrator' ) ) );
+		$this->global_transformations->register_rest_lock();
+		$this->lock();
+
+		$request = new WP_REST_Request( 'POST', '/wp/v2/cld_lock_test/' . $post_id );
+		$request->set_body_params(
+			array(
+				'title'   => 'After',
+				'context' => 'edit',
+				'meta'    => array( Global_Transformations::META_FEATURED_IMAGE_KEY => false ),
+			)
+		);
+		$response = rest_get_server()->dispatch( $request );
+
+		unregister_post_type( 'cld_lock_test' );
+		$GLOBALS['wp_rest_server'] = null;
+
+		$this->assertSame( 200, $response->get_status() );
+		$this->assertSame( 'After', get_post( $post_id )->post_title );
+		$this->assertSame( '1', get_post_meta( $post_id, Global_Transformations::META_FEATURED_IMAGE_KEY, true ) );
+		// The editor gets the stored value back.
+		$this->assertSame( '1', $response->get_data()['meta'][ Global_Transformations::META_FEATURED_IMAGE_KEY ] );
+	}
+
+	/**
+	 * A REST save without the flag doesn't reset it on a post type without custom-fields.
+	 *
+	 * @return void
+	 */
+	public function test_rest_save_without_flag_keeps_stored_flag() {
+		$filter  = ( new ReflectionClass( Filter::class ) )->newInstanceWithoutConstructor();
+		$post    = get_post( self::factory()->post->create() );
+		update_post_meta( $post->ID, Global_Transformations::META_FEATURED_IMAGE_KEY, true );
+		$request = new WP_REST_Request( 'POST', '/wp/v2/posts/' . $post->ID );
+		$request->set_param( 'context', 'edit' );
+		$request->set_param( 'meta', array( 'other' => 'value' ) );
+
+		$response = $filter->pre_filter_rest_content( new WP_REST_Response( array() ), $post, $request );
+
+		$this->assertSame( '1', get_post_meta( $post->ID, Global_Transformations::META_FEATURED_IMAGE_KEY, true ) );
+		$this->assertSame( '1', $response->get_data()['meta'][ Global_Transformations::META_FEATURED_IMAGE_KEY ] );
+	}
+
+	/**
+	 * A REST save with the flag still writes it on a post type without custom-fields.
+	 *
+	 * @return void
+	 */
+	public function test_rest_save_with_flag_writes_it() {
+		$filter  = ( new ReflectionClass( Filter::class ) )->newInstanceWithoutConstructor();
+		$post    = get_post( self::factory()->post->create() );
+		$request = new WP_REST_Request( 'POST', '/wp/v2/posts/' . $post->ID );
+		$request->set_param( 'context', 'edit' );
+		$request->set_param( 'meta', array( Global_Transformations::META_FEATURED_IMAGE_KEY => true ) );
+
+		$filter->pre_filter_rest_content( new WP_REST_Response( array() ), $post, $request );
+
+		$this->assertSame( '1', get_post_meta( $post->ID, Global_Transformations::META_FEATURED_IMAGE_KEY, true ) );
 	}
 
 	/**
