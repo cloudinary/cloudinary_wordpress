@@ -8,6 +8,7 @@ const { test, expect } = require( './fixtures' );
  */
 const { wpEvalFile } = require( './utils/wizard' );
 const { fakeCloudinaryConnected } = require( './utils/connection' );
+const { saveSettings } = require( './utils/settings' );
 const {
 	clearAnalyticsEvents,
 	findAnalyticsEvents,
@@ -17,15 +18,41 @@ const {
 const CACHE_POINT_PATH = '/e2e-test-cache-point/';
 
 /**
- * Creates a real "cache point" (non-media asset parent) post via the same
- * Assets::create_asset_parent() the app itself uses, so the REST endpoints
- * under test have a genuine parent to resolve.
+ * Creates the uploads "cache point" (non-media asset parent) post, if it does
+ * not exist yet, via the same Assets::create_asset_parent() the app itself
+ * uses, so the REST endpoints under test have a genuine parent to resolve.
+ *
+ * Its path must be enabled in the cache settings (`wp_content`), otherwise
+ * the next admin request deletes it.
+ *
+ * @return {string} The cache point URL, as the cache settings UI sends it.
  */
-function createCachePoint() {
-	wpEvalFile( `
-		$assets = get_plugin_instance()->get_component( 'assets' );
-		$assets->create_asset_parent( '${ CACHE_POINT_PATH }', '1' );
+function createUploadsCachePoint() {
+	return wpEvalFile( `
+		$assets  = get_plugin_instance()->get_component( 'assets' );
+		$uploads = wp_get_upload_dir();
+		$url     = trailingslashit( $uploads['baseurl'] );
+		if ( null === $assets->get_asset_parent( $url ) ) {
+			$assets->create_asset_parent( $url, 0 );
+		}
+		echo $url;
 	` );
+}
+
+/**
+ * Checks if the asset parent post for a cache point exists.
+ *
+ * @param {string} cachePoint The cache point URL or path.
+ * @return {boolean} True if the parent exists.
+ */
+function cachePointExists( cachePoint ) {
+	return (
+		'1' ===
+		wpEvalFile( `
+			$assets = get_plugin_instance()->get_component( 'assets' );
+			echo $assets->get_asset_parent( '${ cachePoint }' ) instanceof \\WP_Post ? '1' : '0';
+		` )
+	);
 }
 
 /**
@@ -53,27 +80,43 @@ test.describe( 'Non-media cache analytics', () => {
 		admin,
 		page,
 	} ) => {
-		// Load the admin page before creating the cache point. CACHE_POINT_PATH
-		// is not enabled in the cache settings, so an admin page load's
-		// Assets::activate_parents() treats an existing parent for it as
-		// disabled and deletes it. Creating the parent afterwards means the
-		// REST call below still finds it.
-		await admin.visitAdminPage( 'admin.php', 'page=cloudinary' );
-		createCachePoint();
-		const { restBase, nonce } = await getRestContext( page );
+		// Use the uploads cache point with its path enabled in the cache
+		// settings. Every admin request runs Assets::activate_parents(), which
+		// deletes the parent of any path that is not enabled. A parent for a
+		// disabled path can be deleted by a request from another worker
+		// between its creation and the REST call below, and show_cache then
+		// returns an empty result without tracking the event.
+		const previous = saveSettings( { wp_content: 'on' } );
+		try {
+			const cachePoint = createUploadsCachePoint();
 
-		const response = await page.request.post( `${ restBase }/show_cache`, {
-			headers: { 'X-WP-Nonce': nonce },
-			data: { ID: CACHE_POINT_PATH },
-		} );
-		expect( response.ok() ).toBeTruthy();
-		await page.waitForTimeout( 300 );
+			await admin.visitAdminPage( 'admin.php', 'page=cloudinary' );
+			const { restBase, nonce } = await getRestContext( page );
 
-		const events = findAnalyticsEvents(
-			readAnalyticsEvents(),
-			'cache_items_viewed'
-		);
-		expect( events.length ).toBe( 1 );
+			expect(
+				cachePointExists( cachePoint ),
+				`cache point ${ cachePoint } must exist before show_cache is called`
+			).toBe( true );
+
+			const response = await page.request.post(
+				`${ restBase }/show_cache`,
+				{
+					headers: { 'X-WP-Nonce': nonce },
+					data: { ID: cachePoint },
+				}
+			);
+			expect( response.ok() ).toBeTruthy();
+			await page.waitForTimeout( 300 );
+
+			const events = findAnalyticsEvents(
+				readAnalyticsEvents(),
+				'cache_items_viewed'
+			);
+			expect( events.length ).toBe( 1 );
+			expect( events[ 0 ].cache_point ).toBe( cachePoint );
+		} finally {
+			saveSettings( previous );
+		}
 	} );
 
 	test( 'toggling a cached item emits cache_items_toggled', async ( {
