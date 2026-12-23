@@ -69,6 +69,7 @@ class WPML extends Integrations {
 		add_filter( 'wp_generate_attachment_metadata', array( $this, 'wp_generate_attachment_metadata' ), 10, 3 );
 		add_action( 'cloudinary_ready', array( $this, 'setup_cron' ) );
 		add_filter( 'cloudinary_media_context', array( $this, 'add_wpml_context' ), 10, 2 );
+		add_filter( 'cloudinary_media_own_context', array( $this, 'own_media_context' ), 10, 2 );
 		add_filter( 'cloudinary_media_context_query', array( $this, 'filter_media_context_query' ) );
 		add_filter( 'cloudinary_media_context_things', array( $this, 'filter_media_context_things' ) );
 		add_filter( 'cloudinary_home_url', array( $this, 'home_url' ) );
@@ -180,22 +181,57 @@ class WPML extends Integrations {
 			$context = apply_filters( 'wpml_current_language', null );
 
 			if ( $attachment_id && $this->is_language( $context ) && ! apply_filters( 'wpml_object_id', $attachment_id, 'attachment', false, $context ) ) {
-				$language = apply_filters(
-					'wpml_element_language_code',
-					null,
-					array(
-						'element_id'   => $attachment_id,
-						'element_type' => 'attachment',
-					)
-				);
+				$language = $this->get_attachment_language( $attachment_id );
 
-				if ( is_string( $language ) && '' !== $language ) {
+				if ( $language ) {
 					$context = $language;
 				}
 			}
 		}
 
 		return $context;
+	}
+
+	/**
+	 * Get the own media context of an attachment: its language.
+	 *
+	 * The relationship of an attachment in its own language then finds its relation in any context
+	 * (see Relationship::get_data()). That relationship is used in its own language, and in the
+	 * languages without a translation (see add_wpml_context()).
+	 *
+	 * @param string|null $own_context The own media context.
+	 * @param int         $post_id     The post ID.
+	 *
+	 * @return string|null
+	 */
+	public function own_media_context( $own_context, $post_id ) {
+		if ( 'attachment' !== get_post_type( $post_id ) ) {
+			return $own_context;
+		}
+
+		$language = $this->get_attachment_language( $post_id );
+
+		return $language ? $language : $own_context;
+	}
+
+	/**
+	 * Get the WPML language of an attachment.
+	 *
+	 * @param int $attachment_id The attachment ID.
+	 *
+	 * @return string|null The language code, or null when the attachment has no language.
+	 */
+	protected function get_attachment_language( $attachment_id ) {
+		$language = apply_filters(
+			'wpml_element_language_code',
+			null,
+			array(
+				'element_id'   => $attachment_id,
+				'element_type' => 'attachment',
+			)
+		);
+
+		return is_string( $language ) && '' !== $language ? $language : null;
 	}
 
 	/**

@@ -130,6 +130,7 @@ class Test_WPML_Untranslated_Media extends WP_UnitTestCase {
 		// WPML isn't active, so the constructor doesn't register any hook.
 		$this->wpml = new WPML( \Cloudinary\get_plugin_instance() );
 		add_filter( 'cloudinary_media_context', array( $this->wpml, 'add_wpml_context' ), 10, 2 );
+		add_filter( 'cloudinary_media_own_context', array( $this->wpml, 'own_media_context' ), 10, 2 );
 		add_filter( 'cloudinary_media_context_query', array( $this->wpml, 'filter_media_context_query' ) );
 		add_filter( 'cloudinary_media_context_things', array( $this->wpml, 'filter_media_context_things' ) );
 		add_filter( 'cloudinary_contextualized_post_id', array( $this->wpml, 'contextualized_post_id' ) );
@@ -567,6 +568,20 @@ class Test_WPML_Untranslated_Media extends WP_UnitTestCase {
 	}
 
 	/**
+	 * The older contexts, each delivered on a page in another language and in the attachment's own language.
+	 *
+	 * @return array
+	 */
+	public function data_older_contexts_and_pages() {
+		return array(
+			'default on fr' => array( 'default', 'fr' ),
+			'fr on fr'      => array( 'fr', 'fr' ),
+			'default on en' => array( 'default', 'en' ),
+			'fr on en'      => array( 'fr', 'en' ),
+		);
+	}
+
+	/**
 	 * An untranslated attachment whose only relation is in an older context keeps its
 	 * transformations and overlays in the languages without a translation.
 	 *
@@ -585,12 +600,14 @@ class Test_WPML_Untranslated_Media extends WP_UnitTestCase {
 
 		$this->assertSame( 'e_sepia/l_text:Arial_20:Hello/fl_layer_apply', Relate::get_transformations( $original_id, true ) );
 
-		// The same relation in another language without a translation.
-		wp_cache_flush();
-		$this->language = 'de';
-		$relationship   = new Relationship( $original_id );
-		$this->assertSame( 'e_sepia', $relationship->transformations );
-		$this->assertSame( $overlay, $relationship->text_overlay );
+		// The same relation in another language without a translation, and in its own language.
+		foreach ( array( 'de', 'en' ) as $language ) {
+			wp_cache_flush();
+			$this->language = $language;
+			$relationship   = new Relationship( $original_id );
+			$this->assertSame( 'e_sepia', $relationship->transformations, $language );
+			$this->assertSame( $overlay, $relationship->text_overlay, $language );
+		}
 	}
 
 	/**
@@ -598,19 +615,20 @@ class Test_WPML_Untranslated_Media extends WP_UnitTestCase {
 	 * its relation in its own language with the transformations, overlays and public ID, and a later
 	 * edit is used in every language.
 	 *
-	 * @dataProvider data_older_contexts
+	 * @dataProvider data_older_contexts_and_pages
 	 *
-	 * @param string $context The context of the relation.
+	 * @param string $context  The context of the relation.
+	 * @param string $language The language of the page that delivers the attachment.
 	 *
 	 * @return void
 	 */
-	public function test_delivery_of_an_older_relation( $context ) {
+	public function test_delivery_of_an_older_relation( $context, $language ) {
 		$original_id = $this->create_attachment();
 		$this->set_language( $original_id, 1, 'en' );
 		$sized_url = $this->get_sized_url( $original_id );
 		$overlay   = wp_json_encode( array( 'transformation' => 'l_text:Arial_20:Hello/fl_layer_apply' ) );
 		$this->add_relation( $original_id, $sized_url, $context, 'e_sepia', $overlay );
-		$this->language = 'fr';
+		$this->language = $language;
 
 		$this->get_delivery( new Test_WPML_Untranslated_Media_Sync() )->create_delivery( $original_id );
 		Relationship::get_relationship( $original_id )->do_save();
@@ -628,15 +646,105 @@ class Test_WPML_Untranslated_Media extends WP_UnitTestCase {
 		$relationship->transformations = 'e_grayscale';
 		$relationship->do_save();
 
-		foreach ( array( 'fr', 'en' ) as $language ) {
+		foreach ( array( 'fr', 'en' ) as $page ) {
 			wp_cache_flush();
-			$this->language = $language;
-			$this->assertSame( 'e_grayscale', ( new Relationship( $original_id ) )->transformations, $language );
+			$this->language = $page;
+			$this->assertSame( 'e_grayscale', ( new Relationship( $original_id ) )->transformations, $page );
 		}
 
 		// On the French page, the lookup can return the older relation, for its public ID only.
 		$this->language = 'fr';
 		$this->assertSame( array( array( $original_id, $context ) ), $this->query_relations( array( $sized_url ) ) );
+	}
+
+	/**
+	 * The orders of the requests, with a cold cache before each request or a cache shared by the requests.
+	 *
+	 * @return array
+	 */
+	public function data_request_orders() {
+		return array(
+			'en then fr, cold cache'   => array( array( 'en', 'fr' ), true ),
+			'fr then en, cold cache'   => array( array( 'fr', 'en' ), true ),
+			'en then fr, shared cache' => array( array( 'en', 'fr' ), false ),
+			'fr then en, shared cache' => array( array( 'fr', 'en' ), false ),
+		);
+	}
+
+	/**
+	 * The relation of an untranslated attachment doesn't depend on the language of the request, as
+	 * the relationship is cached by post and context only.
+	 *
+	 * @dataProvider data_request_orders
+	 *
+	 * @param string[] $languages The languages of the requests, in order.
+	 * @param bool     $cold      Whether the cache is flushed before each request.
+	 *
+	 * @return void
+	 */
+	public function test_relation_of_an_untranslated_attachment_is_the_same_in_every_language( $languages, $cold ) {
+		$original_id = $this->create_attachment();
+		$this->set_language( $original_id, 1, 'en' );
+		$this->add_relation( $original_id, 'original.jpg', 'fr', 'e_sepia' );
+		$relation_id = $this->get_rows( $original_id )[0]['id'];
+
+		wp_cache_flush();
+		foreach ( $languages as $language ) {
+			if ( $cold ) {
+				wp_cache_flush();
+			}
+			$this->language = $language;
+			$data           = ( new Relationship( $original_id ) )->get_data();
+
+			$this->assertSame( 'en', Utils::get_media_context( $original_id ), $language );
+			$this->assertSame( $relation_id, isset( $data['id'] ) ? $data['id'] : null, $language );
+		}
+	}
+
+	/**
+	 * An attachment with a translation in the current language has the current language as
+	 * context: its relation in its own language isn't returned, and isn't moved to the current language.
+	 *
+	 * @return void
+	 */
+	public function test_relation_of_a_translated_attachment_stays_in_its_language() {
+		$original_id    = $this->create_attachment();
+		$translation_id = $this->create_attachment();
+		$this->set_language( $original_id, 1, 'en' );
+		$this->set_language( $translation_id, 1, 'fr', 'en' );
+		$this->add_relation( $original_id, 'shared.jpg', 'en', 'e_sepia' );
+		$this->language = 'fr';
+
+		$this->assertSame( 'fr', Utils::get_media_context( $original_id ) );
+		$this->assertNull( ( new Relationship( $original_id ) )->get_data() );
+
+		\Cloudinary\Delivery::update_size_relations_public_id( $original_id, 'canola-' . $original_id );
+		Relationship::get_relationship( $original_id )->do_save();
+
+		$rows = $this->get_rows( $original_id );
+		$this->assertCount( 1, $rows );
+		$this->assertSame( 'en', $rows[0]['media_context'] );
+		$this->assertSame( 'e_sepia', $rows[0]['transformations'] );
+	}
+
+	/**
+	 * Without WPML, a relation in another context isn't found, as before.
+	 *
+	 * @return void
+	 */
+	public function test_without_wpml_a_relation_in_another_context_is_not_found() {
+		remove_all_filters( 'cloudinary_media_context' );
+		remove_all_filters( 'cloudinary_media_own_context' );
+		remove_all_filters( 'cloudinary_media_context_things' );
+		remove_all_filters( 'cloudinary_media_context_query' );
+		remove_all_filters( 'cloudinary_contextualized_post_id' );
+
+		$original_id = $this->create_attachment();
+		$this->add_relation( $original_id, 'original.jpg', 'fr', 'e_sepia' );
+
+		$this->assertSame( 'default', Utils::get_media_context( $original_id ) );
+		$this->assertNull( ( new Relationship( $original_id ) )->get_data() );
+		$this->assertSame( array(), $this->query_relations( array( 'original.jpg' ) ) );
 	}
 
 	/**

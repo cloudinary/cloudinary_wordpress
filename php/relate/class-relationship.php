@@ -80,49 +80,93 @@ class Relationship {
 		if ( $cache_data ) {
 			return $cache_data;
 		}
+
+		if ( $this->is_own_context() ) {
+			$data = $this->get_own_context_data();
+
+			self::set_cache( $this->post_id, $this->context, $data );
+
+			return $data;
+		}
+
 		global $wpdb;
 		$table_name = Utils::get_relationship_table();
 		// method_exists guard handles the case where Utils was autoloaded from the old plugin version during a plugin update request.
 		$default_contexts = method_exists( Utils::class, 'get_media_context_things' ) ? Utils::get_media_context_things() : array( 'default' ); // @phpstan-ignore function.alreadyNarrowedType
 
-		if ( in_array( $this->context, $default_contexts, true ) ) {
-			// If the context is in the default contexts, we want to query for all of them.
-			// This ensures that a media uploaded with a previous default context will still be found, even if the default context has changed since it was uploaded.
-			$contexts = $default_contexts;
+		// If the context is in the default contexts, we want to query for all of them.
+		// This ensures that a media uploaded with a previous default context will still be found, even if the default context has changed since it was uploaded.
+		$contexts = in_array( $this->context, $default_contexts, true ) ? $default_contexts : array( $this->context );
 
-			// Create the context query placeholders by filling an array with the correct number of %s placeholders and then imploding it into a string.
-			$context_query = implode( ', ', array_fill( 0, count( $contexts ), '%s' ) );
+		// Create the context query placeholders by filling an array with the correct number of %s placeholders and then imploding it into a string.
+		$context_query = implode( ', ', array_fill( 0, count( $contexts ), '%s' ) );
 
-			// Prepare arguments for the SQL query.
-			$query_args = array_merge(
-				array( $this->post_id ),
-				$contexts,
-				array( $this->context )
-			);
+		// Prepare arguments for the SQL query.
+		$query_args = array_merge(
+			array( $this->post_id ),
+			$contexts,
+			array( $this->context )
+		);
 
-			// phpcs:ignore WordPress.DB
-			$sql = $wpdb->prepare(
-				"SELECT * FROM {$table_name} WHERE `post_id` = %d AND `media_context` IN ({$context_query}) ORDER BY FIELD(`media_context`, %s) DESC LIMIT 1", // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared,WordPress.DB.PreparedSQL.NotPrepared
-				$query_args
-			);
-		} else {
-			// A context of its own, e.g. the language of an untranslated WPML attachment shown in another language.
-			// Its relation can still be stored in an older context, e.g. 'default' from before the multilingual
-			// plugin, or the language of the request that created it. Take the own context first, then 'default',
-			// then the oldest relation. The order doesn't depend on the current request, as the result is cached
-			// by post and context only.
-			// phpcs:ignore WordPress.DB
-			$sql = $wpdb->prepare(
-				"SELECT * FROM {$table_name} WHERE `post_id` = %d ORDER BY FIELD(`media_context`, 'default', %s) DESC, `id` ASC LIMIT 1", // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
-				$this->post_id,
-				$this->context
-			);
-		}
+		// phpcs:ignore WordPress.DB
+		$sql  = $wpdb->prepare(
+			"SELECT * FROM {$table_name} WHERE `post_id` = %d AND `media_context` IN ({$context_query}) ORDER BY FIELD(`media_context`, %s) DESC LIMIT 1", // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared,WordPress.DB.PreparedSQL.NotPrepared
+			$query_args
+		);
 		$data = $wpdb->get_row( $sql, ARRAY_A ); // phpcs:ignore WordPress.DB
 
 		self::set_cache( $this->post_id, $this->context, $data );
 
 		return $data;
+	}
+
+	/**
+	 * Check whether the context of this relationship is the own media context of the post.
+	 *
+	 * @return bool
+	 */
+	protected function is_own_context() {
+		/**
+		 * Filter the own media context of a post.
+		 *
+		 * The own media context is the same in every request, e.g. the language of an attachment
+		 * in a multilingual site, while the media context can depend on the request. When the
+		 * relationship is in the own context, its relation can be stored in any context, e.g.
+		 * 'default' from before the multilingual plugin, or another language that created it.
+		 *
+		 * @hook  cloudinary_media_own_context
+		 * @since 3.4.1
+		 *
+		 * @param string|null $own_context The own media context, null when the post has none.
+		 * @param int         $post_id     The post ID.
+		 *
+		 * @return string|null
+		 */
+		$own_context = apply_filters( 'cloudinary_media_own_context', null, $this->post_id );
+
+		return is_string( $own_context ) && '' !== $own_context && sanitize_key( $own_context ) === $this->context;
+	}
+
+	/**
+	 * Get the relation of a post in its own media context.
+	 *
+	 * The relation in the own context comes first, then the one in 'default', then the oldest. The
+	 * order doesn't depend on the request, as the result is cached by post and context only.
+	 *
+	 * @return array|null
+	 */
+	protected function get_own_context_data() {
+		global $wpdb;
+		$table_name = Utils::get_relationship_table();
+
+		// phpcs:ignore WordPress.DB
+		$sql = $wpdb->prepare(
+			"SELECT * FROM {$table_name} WHERE `post_id` = %d ORDER BY FIELD(`media_context`, 'default', %s) DESC, `id` ASC LIMIT 1", // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+			$this->post_id,
+			$this->context
+		);
+
+		return $wpdb->get_row( $sql, ARRAY_A ); // phpcs:ignore WordPress.DB
 	}
 
 	/**
