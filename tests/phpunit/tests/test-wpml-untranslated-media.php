@@ -611,9 +611,9 @@ class Test_WPML_Untranslated_Media extends WP_UnitTestCase {
 	}
 
 	/**
-	 * Delivering an untranslated attachment whose only relation is in an older context creates
-	 * its relation in its own language with the transformations, overlays and public ID, and a later
-	 * edit is used in every language.
+	 * Delivering an untranslated attachment whose only relation is in an older context replaces
+	 * it with a relation in its own language, with the transformations, overlays and public ID, and a
+	 * later edit is used in every language.
 	 *
 	 * @dataProvider data_older_contexts_and_pages
 	 *
@@ -634,7 +634,7 @@ class Test_WPML_Untranslated_Media extends WP_UnitTestCase {
 		Relationship::get_relationship( $original_id )->do_save();
 
 		$rows = array_column( $this->get_rows( $original_id ), null, 'media_context' );
-		$this->assertSame( array( $context, 'en' ), array_keys( $rows ) );
+		$this->assertSame( array( 'en' ), array_keys( $rows ) );
 		$this->assertSame( 'e_sepia', $rows['en']['transformations'] );
 		$this->assertSame( $overlay, $rows['en']['text_overlay'] );
 		$this->assertSame( 'canola-' . $original_id, $rows['en']['public_id'] );
@@ -652,9 +652,10 @@ class Test_WPML_Untranslated_Media extends WP_UnitTestCase {
 			$this->assertSame( 'e_grayscale', ( new Relationship( $original_id ) )->transformations, $page );
 		}
 
-		// On the French page, the lookup can return the older relation, for its public ID only.
-		$this->language = 'fr';
-		$this->assertSame( array( array( $original_id, $context ) ), $this->query_relations( array( $sized_url ) ) );
+		foreach ( array( 'fr', 'en', 'de' ) as $page ) {
+			$this->language = $page;
+			$this->assertSame( array( array( $original_id, 'en' ) ), $this->query_relations( array( $sized_url ) ), $page );
+		}
 	}
 
 	/**
@@ -728,7 +729,107 @@ class Test_WPML_Untranslated_Media extends WP_UnitTestCase {
 	}
 
 	/**
-	 * Without WPML, a relation in another context isn't found, as before.
+	 * Saving the relation of an attachment outside its own context, e.g. an older French relation
+	 * of an attachment translated in French, keeps its other relations, as before.
+	 *
+	 * @return void
+	 */
+	public function test_saving_outside_the_own_context_keeps_the_other_relations() {
+		$original_id    = $this->create_attachment();
+		$translation_id = $this->create_attachment();
+		$this->set_language( $original_id, 1, 'en' );
+		$this->set_language( $translation_id, 1, 'fr', 'en' );
+		$this->add_relation( $original_id, 'shared.jpg', 'en', 'e_sepia' );
+		$this->add_relation( $original_id, 'shared.jpg', 'fr', 'e_grayscale' );
+		$this->language = 'fr';
+
+		$relationship                  = new Relationship( $original_id );
+		$relationship->transformations = 'e_blur';
+		$relationship->do_save();
+
+		$rows = array_column( $this->get_rows( $original_id ), 'transformations', 'media_context' );
+		$this->assertSame(
+			array(
+				'en' => 'e_sepia',
+				'fr' => 'e_blur',
+			),
+			$rows
+		);
+	}
+
+	/**
+	 * The languages of the unsync request.
+	 *
+	 * @return array
+	 */
+	public function data_unsync_languages() {
+		return array(
+			'en' => array( 'en' ),
+			'fr' => array( 'fr' ),
+		);
+	}
+
+	/**
+	 * After an unsync of an untranslated attachment that has relations in its own language and in an
+	 * older context, no language delivers it from Cloudinary any more.
+	 *
+	 * @dataProvider data_unsync_languages
+	 *
+	 * @param string $language The language of the unsync request.
+	 *
+	 * @return void
+	 */
+	public function test_unsync_disables_the_attachment_in_every_language( $language ) {
+		$original_id = $this->create_attachment();
+		$this->set_language( $original_id, 1, 'en' );
+		$sized_url = $this->get_sized_url( $original_id );
+		$this->add_relation( $original_id, $sized_url, 'en', 'e_sepia' );
+		$this->add_relation( $original_id, $sized_url, 'fr', 'e_sepia' );
+		$this->language = $language;
+
+		$this->get_delivery( new Test_WPML_Untranslated_Media_Sync() )->unsync_size_relationship( $original_id );
+		Relationship::get_relationship( $original_id )->do_save();
+
+		foreach ( array( 'en', 'fr', 'de' ) as $page ) {
+			$this->language = $page;
+			wp_cache_flush();
+			$relations = Utils::query_relations( array(), array( $sized_url ) );
+
+			$this->assertNotEmpty( $relations, $page );
+			foreach ( $relations as $relation ) {
+				$this->assertEmpty( $relation['public_id'], $page );
+				$this->assertSame( 'disable', $relation['post_state'], $page );
+			}
+		}
+	}
+
+	/**
+	 * Replacing an older relation of an attachment doesn't change the relations of a translation
+	 * that shares the file.
+	 *
+	 * @return void
+	 */
+	public function test_delivery_keeps_the_relations_of_a_translation() {
+		$original_id    = $this->create_attachment();
+		$translation_id = $this->create_attachment();
+		$this->set_language( $original_id, 1, 'en' );
+		$this->set_language( $translation_id, 1, 'fr', 'en' );
+		$sized_url = $this->get_sized_url( $original_id );
+		$this->add_relation( $original_id, $sized_url, 'default', 'e_sepia' );
+		$this->add_relation( $translation_id, $sized_url, 'fr', 'e_grayscale' );
+		$this->add_relation( $translation_id, 'translated.jpg', 'default', 'e_blur' );
+		$translation_rows = $this->get_rows( $translation_id );
+		$this->language   = 'en';
+
+		$this->get_delivery( new Test_WPML_Untranslated_Media_Sync() )->create_delivery( $original_id );
+		Relationship::get_relationship( $original_id )->do_save();
+
+		$this->assertSame( array( 'en' ), array_column( $this->get_rows( $original_id ), 'media_context' ) );
+		$this->assertSame( $translation_rows, $this->get_rows( $translation_id ) );
+	}
+
+	/**
+	 * Without WPML, a relation in another context isn't found or deleted, as before.
 	 *
 	 * @return void
 	 */
@@ -745,6 +846,15 @@ class Test_WPML_Untranslated_Media extends WP_UnitTestCase {
 		$this->assertSame( 'default', Utils::get_media_context( $original_id ) );
 		$this->assertNull( ( new Relationship( $original_id ) )->get_data() );
 		$this->assertSame( array(), $this->query_relations( array( 'original.jpg' ) ) );
+
+		// Saving the relation in the context keeps the relations of other contexts.
+		$this->add_relation( $original_id, 'original.jpg', 'default', 'e_grayscale' );
+		wp_cache_flush();
+		$relationship                  = new Relationship( $original_id );
+		$relationship->transformations = 'e_blur';
+		$relationship->do_save();
+
+		$this->assertCount( 2, $this->get_rows( $original_id ) );
 	}
 
 	/**
@@ -769,8 +879,10 @@ class Test_WPML_Untranslated_Media extends WP_UnitTestCase {
 		Relationship::get_relationship( $original_id )->do_save();
 		$wpdb->suppress_errors( $suppress );
 
+		$this->assertCount( 1, $this->get_rows( $original_id ) );
 		$this->assertSame( 'default', $this->get_rows( $original_id )[0]['media_context'] );
 		$this->assertSame( 'e_sepia', $this->get_rows( $original_id )[0]['transformations'] );
+		$this->assertCount( 1, $this->get_rows( $other_id ) );
 		$this->assertSame( 'e_grayscale', $this->get_rows( $other_id )[0]['transformations'] );
 	}
 

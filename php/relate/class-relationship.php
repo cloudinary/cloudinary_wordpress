@@ -235,9 +235,41 @@ class Relationship {
 
 		if ( ! empty( $data['id'] ) ) {
 			$update = $wpdb->update( Utils::get_relationship_table(), $data, array( 'id' => $data['id'] ), array( '%s' ), array( '%d' ) );// phpcs:ignore WordPress.DB
+
+			if ( false !== $update ) {
+				$this->delete_other_relations( (int) $data['id'] );
+			}
 		}
 
 		return $update;
+	}
+
+	/**
+	 * Delete the other relations of the post, once its relation in its own context is saved.
+	 *
+	 * In its own context, the relationship can use a relation stored in an older context, and
+	 * create_delivery() recreates it in the own context. The older relations would then keep
+	 * their public ID and state on the pages that still find them, e.g. after an unsync. They are
+	 * only deleted after a successful save, so the data isn't lost when the save fails.
+	 *
+	 * @param int $relation_id The ID of the saved relation.
+	 *
+	 * @return void
+	 */
+	protected function delete_other_relations( $relation_id ) {
+		if ( ! $this->is_own_context() ) {
+			return;
+		}
+
+		global $wpdb;
+		$table_name = Utils::get_relationship_table();
+
+		$deleted = $wpdb->query( $wpdb->prepare( "DELETE FROM {$table_name} WHERE `post_id` = %d AND `id` <> %d", $this->post_id, $relation_id ) ); // phpcs:ignore WordPress.DB
+
+		if ( $deleted ) {
+			// The delivery lookups and the relationships of other contexts can be cached with the deleted relations.
+			do_action( 'cloudinary_flush_cache' );
+		}
 	}
 
 	/**
