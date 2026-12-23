@@ -236,6 +236,24 @@ class Test_Gallery_Contextualize_Asset extends WP_UnitTestCase {
 
 		$this->assertSame( array( $this->get_asset() ), $this->render_media_assets( $gallery ) );
 	}
+
+	/**
+	 * A video saved in the block without its media type is still rendered as a video.
+	 *
+	 * @return void
+	 */
+	public function test_render_adds_video_media_type() {
+		wp_update_post(
+			array(
+				'ID'             => $this->original_id,
+				'post_mime_type' => 'video/mp4',
+			)
+		);
+		$gallery = $this->get_gallery( array( $this->original_id => 'original' ) );
+		$assets  = $this->render_media_assets( $gallery );
+
+		$this->assertSame( 'video', $assets[0]['mediaType'] );
+	}
 }
 
 /**

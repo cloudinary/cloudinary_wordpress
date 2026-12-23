@@ -158,6 +158,27 @@ class Test_Gallery_Image_Data extends WP_UnitTestCase {
 	}
 
 	/**
+	 * Create a video attachment.
+	 *
+	 * @param int         $parent_id The post the attachment is attached to.
+	 * @param string|null $public_id The Cloudinary public ID, or null if the attachment isn't synced.
+	 *
+	 * @return int
+	 */
+	protected function create_video( $parent_id = 0, $public_id = null ) {
+		$video_id = $this->create_image( $parent_id, $public_id );
+
+		wp_update_post(
+			array(
+				'ID'             => $video_id,
+				'post_mime_type' => 'video/mp4',
+			)
+		);
+
+		return $video_id;
+	}
+
+	/**
 	 * Create a draft owned by the given user.
 	 *
 	 * @param int $author_id The author.
@@ -267,7 +288,48 @@ class Test_Gallery_Image_Data extends WP_UnitTestCase {
 	}
 
 	/**
-	 * IDs that aren't image attachments, or aren't IDs, are skipped without errors. Integer strings are accepted.
+	 * A video is returned in place among the images, with the media type the gallery widget needs to play it.
+	 *
+	 * @return void
+	 */
+	public function test_video_is_returned_with_its_media_type() {
+		$image_id = $this->create_image( 0, 'image' );
+		$video_id = $this->create_video( 0, 'video' );
+
+		wp_set_current_user( self::$author_id );
+
+		$this->assertSame(
+			array(
+				array(
+					'attachmentId' => $video_id,
+					'publicId'     => 'video',
+					'mediaType'    => 'video',
+				),
+				array(
+					'attachmentId' => $image_id,
+					'publicId'     => 'image',
+				),
+			),
+			$this->gallery->get_image_data( array( array( 'id' => $video_id ), array( 'id' => $image_id ) ), true )
+		);
+	}
+
+	/**
+	 * Videos get the same access checks as images.
+	 *
+	 * @return void
+	 */
+	public function test_contributor_video_access() {
+		$private_id  = $this->create_video( $this->create_draft( self::$admin_id ), 'private-draft-video' );
+		$readable_id = $this->create_video( 0, 'unattached-video' );
+		$unsynced_id = $this->create_video();
+
+		$this->assertSame( array( $readable_id ), $this->get_image_ids( self::$contributor_id, array( $private_id, $readable_id, $unsynced_id ) ) );
+		$this->assertSame( array(), $this->upload->uploaded );
+	}
+
+	/**
+	 * IDs that aren't image or video attachments, or aren't IDs, are skipped without errors. Integer strings are accepted.
 	 *
 	 * @return void
 	 */
