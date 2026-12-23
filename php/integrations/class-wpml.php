@@ -223,7 +223,7 @@ class WPML extends Integrations {
 		$contexts     = Utils::get_media_context_things();
 		$in_contexts  = implode( ', ', array_fill( 0, count( $contexts ), '%s' ) );
 
-		// The WPML table can have another collation than the relationship table, so the language codes are compared as bytes.
+		// The WPML table can have another collation than the relationship table, so the language codes are compared in one collation. It also ignores the case, as the media context is lowercase.
 		// phpcs:disable WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare -- Table names can't be placeholders; the contexts placeholders are built above.
 		$untranslated = $wpdb->prepare(
 			"NOT EXISTS (
@@ -235,7 +235,7 @@ class WPML extends Integrations {
 				SELECT 1 FROM {$translations} AS attachment_language
 				WHERE attachment_language.element_type = 'post_attachment'
 				AND attachment_language.element_id = {$relations}.post_id
-				AND CAST( attachment_language.language_code AS BINARY ) = CAST( {$relations}.media_context AS BINARY )
+				AND CONVERT( attachment_language.language_code USING utf8mb4 ) = CONVERT( {$relations}.media_context USING utf8mb4 )
 				AND NOT EXISTS (
 					SELECT 1 FROM {$translations} AS translation
 					WHERE translation.trid = attachment_language.trid
@@ -247,7 +247,7 @@ class WPML extends Integrations {
 						SELECT 1 FROM {$translations} AS original_language
 						INNER JOIN {$relations} AS original_relation
 						ON original_relation.post_id = original_language.element_id
-						AND CAST( original_relation.media_context AS BINARY ) = CAST( original_language.language_code AS BINARY )
+						AND CONVERT( original_relation.media_context USING utf8mb4 ) = CONVERT( original_language.language_code USING utf8mb4 )
 						WHERE original_language.trid = attachment_language.trid
 						AND original_language.source_language_code IS NULL
 						AND original_relation.url_hash = {$relations}.url_hash

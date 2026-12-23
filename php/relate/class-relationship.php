@@ -85,25 +85,39 @@ class Relationship {
 		// method_exists guard handles the case where Utils was autoloaded from the old plugin version during a plugin update request.
 		$default_contexts = method_exists( Utils::class, 'get_media_context_things' ) ? Utils::get_media_context_things() : array( 'default' ); // @phpstan-ignore function.alreadyNarrowedType
 
-		// If the context is in the default contexts, we want to query for all of them.
-		// This ensures that a media uploaded with a previous default context will still be found, even if the default context has changed since it was uploaded.
-		$contexts = in_array( $this->context, $default_contexts, true ) ? $default_contexts : array( $this->context );
+		if ( in_array( $this->context, $default_contexts, true ) ) {
+			// If the context is in the default contexts, we want to query for all of them.
+			// This ensures that a media uploaded with a previous default context will still be found, even if the default context has changed since it was uploaded.
+			$contexts = $default_contexts;
 
-		// Create the context query placeholders by filling an array with the correct number of %s placeholders and then imploding it into a string.
-		$context_query = implode( ', ', array_fill( 0, count( $contexts ), '%s' ) );
+			// Create the context query placeholders by filling an array with the correct number of %s placeholders and then imploding it into a string.
+			$context_query = implode( ', ', array_fill( 0, count( $contexts ), '%s' ) );
 
-		// Prepare arguments for the SQL query.
-		$query_args = array_merge(
-			array( $this->post_id ),
-			$contexts,
-			array( $this->context )
-		);
+			// Prepare arguments for the SQL query.
+			$query_args = array_merge(
+				array( $this->post_id ),
+				$contexts,
+				array( $this->context )
+			);
 
-		// phpcs:ignore WordPress.DB
-		$sql  = $wpdb->prepare(
-			"SELECT * FROM {$table_name} WHERE `post_id` = %d AND `media_context` IN ({$context_query}) ORDER BY FIELD(`media_context`, %s) DESC LIMIT 1", // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared,WordPress.DB.PreparedSQL.NotPrepared
-			$query_args
-		);
+			// phpcs:ignore WordPress.DB
+			$sql = $wpdb->prepare(
+				"SELECT * FROM {$table_name} WHERE `post_id` = %d AND `media_context` IN ({$context_query}) ORDER BY FIELD(`media_context`, %s) DESC LIMIT 1", // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared,WordPress.DB.PreparedSQL.NotPrepared
+				$query_args
+			);
+		} else {
+			// A context of its own, e.g. the language of an untranslated WPML attachment shown in another language.
+			// Its relation can still be stored in an older context, e.g. 'default' from before the multilingual
+			// plugin, or the language of the request that created it. Take the own context first, then 'default',
+			// then the oldest relation. The order doesn't depend on the current request, as the result is cached
+			// by post and context only.
+			// phpcs:ignore WordPress.DB
+			$sql = $wpdb->prepare(
+				"SELECT * FROM {$table_name} WHERE `post_id` = %d ORDER BY FIELD(`media_context`, 'default', %s) DESC, `id` ASC LIMIT 1", // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+				$this->post_id,
+				$this->context
+			);
+		}
 		$data = $wpdb->get_row( $sql, ARRAY_A ); // phpcs:ignore WordPress.DB
 
 		self::set_cache( $this->post_id, $this->context, $data );
@@ -255,7 +269,8 @@ class Relationship {
 	 * Delete the relationship cache.
 	 */
 	public function delete_cache() {
-		$key = $this->post_id . $this->media_context;
+		// The cache key is the context of this object, which can differ from the context of the relation found for it.
+		$key = $this->post_id . $this->context;
 
 		wp_cache_delete( $key, Sync::META_KEYS['cloudinary'] );
 	}

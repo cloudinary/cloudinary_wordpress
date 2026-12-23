@@ -221,10 +221,11 @@ class Test_WPML_Untranslated_Media extends WP_UnitTestCase {
 	 * @param string $sized_url       The sized URL.
 	 * @param string $media_context   The media context.
 	 * @param string $transformations The transformations.
+	 * @param string $text_overlay    The text overlay.
 	 *
 	 * @return void
 	 */
-	protected function add_relation( $attachment_id, $sized_url, $media_context, $transformations = null ) {
+	protected function add_relation( $attachment_id, $sized_url, $media_context, $transformations = null, $text_overlay = null ) {
 		global $wpdb;
 
 		$wpdb->insert( // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery
@@ -237,6 +238,7 @@ class Test_WPML_Untranslated_Media extends WP_UnitTestCase {
 				'sync_type'       => 'media',
 				'post_state'      => 'inherit',
 				'transformations' => $transformations,
+				'text_overlay'    => $text_overlay,
 				'url_hash'        => md5( $sized_url ),
 				'public_hash'     => md5( 'canola-' . $attachment_id ),
 			)
@@ -549,6 +551,135 @@ class Test_WPML_Untranslated_Media extends WP_UnitTestCase {
 		$this->assertCount( 1, $rows );
 		$this->assertSame( 'en', $rows[0]['media_context'] );
 		$this->assertSame( array( $original_id ), $sync->synced );
+	}
+
+	/**
+	 * The relations stored in an older context, for the older context tests: [ 'default' ] for a
+	 * relation from before WPML, [ 'fr' ] for a relation created by a request in French.
+	 *
+	 * @return array
+	 */
+	public function data_older_contexts() {
+		return array(
+			'default' => array( 'default' ),
+			'fr'      => array( 'fr' ),
+		);
+	}
+
+	/**
+	 * An untranslated attachment whose only relation is in an older context keeps its
+	 * transformations and overlays in the languages without a translation.
+	 *
+	 * @dataProvider data_older_contexts
+	 *
+	 * @param string $context The context of the relation.
+	 *
+	 * @return void
+	 */
+	public function test_older_relation_keeps_its_transformations( $context ) {
+		$original_id = $this->create_attachment();
+		$this->set_language( $original_id, 1, 'en' );
+		$overlay = wp_json_encode( array( 'transformation' => 'l_text:Arial_20:Hello/fl_layer_apply' ) );
+		$this->add_relation( $original_id, 'original.jpg', $context, 'e_sepia', $overlay );
+		$this->language = 'fr';
+
+		$this->assertSame( 'e_sepia/l_text:Arial_20:Hello/fl_layer_apply', Relate::get_transformations( $original_id, true ) );
+
+		// The same relation in another language without a translation.
+		wp_cache_flush();
+		$this->language = 'de';
+		$relationship   = new Relationship( $original_id );
+		$this->assertSame( 'e_sepia', $relationship->transformations );
+		$this->assertSame( $overlay, $relationship->text_overlay );
+	}
+
+	/**
+	 * Delivering an untranslated attachment whose only relation is in an older context creates
+	 * its relation in its own language with the transformations, overlays and public ID, and a later
+	 * edit is used in every language.
+	 *
+	 * @dataProvider data_older_contexts
+	 *
+	 * @param string $context The context of the relation.
+	 *
+	 * @return void
+	 */
+	public function test_delivery_of_an_older_relation( $context ) {
+		$original_id = $this->create_attachment();
+		$this->set_language( $original_id, 1, 'en' );
+		$sized_url = $this->get_sized_url( $original_id );
+		$overlay   = wp_json_encode( array( 'transformation' => 'l_text:Arial_20:Hello/fl_layer_apply' ) );
+		$this->add_relation( $original_id, $sized_url, $context, 'e_sepia', $overlay );
+		$this->language = 'fr';
+
+		$this->get_delivery( new Test_WPML_Untranslated_Media_Sync() )->create_delivery( $original_id );
+		Relationship::get_relationship( $original_id )->do_save();
+
+		$rows = array_column( $this->get_rows( $original_id ), null, 'media_context' );
+		$this->assertSame( array( $context, 'en' ), array_keys( $rows ) );
+		$this->assertSame( 'e_sepia', $rows['en']['transformations'] );
+		$this->assertSame( $overlay, $rows['en']['text_overlay'] );
+		$this->assertSame( 'canola-' . $original_id, $rows['en']['public_id'] );
+		$this->assertSame( 'inherit', $rows['en']['post_state'] );
+
+		// The asset edit page saves the transformations of the relation it gets.
+		wp_cache_flush();
+		$relationship                  = Relationship::get_relationship( $original_id );
+		$relationship->transformations = 'e_grayscale';
+		$relationship->do_save();
+
+		foreach ( array( 'fr', 'en' ) as $language ) {
+			wp_cache_flush();
+			$this->language = $language;
+			$this->assertSame( 'e_grayscale', ( new Relationship( $original_id ) )->transformations, $language );
+		}
+
+		// On the French page, the lookup can return the older relation, for its public ID only.
+		$this->language = 'fr';
+		$this->assertSame( array( array( $original_id, $context ) ), $this->query_relations( array( $sized_url ) ) );
+	}
+
+	/**
+	 * Moving an older relation to the own language can't take the relation of another attachment
+	 * that shares the file: the update fails on the unique key, and both relations stay.
+	 *
+	 * @return void
+	 */
+	public function test_moving_an_older_relation_keeps_the_relation_of_another_attachment() {
+		global $wpdb;
+
+		$original_id = $this->create_attachment();
+		$other_id    = $this->create_attachment();
+		$this->set_language( $original_id, 1, 'en' );
+		$this->set_language( $other_id, 2, 'en' );
+		$this->add_relation( $original_id, 'shared.jpg', 'default', 'e_sepia' );
+		$this->add_relation( $other_id, 'shared.jpg', 'en', 'e_grayscale' );
+		$this->language = 'fr';
+
+		\Cloudinary\Delivery::update_size_relations_public_id( $original_id, 'canola-' . $original_id );
+		$suppress = $wpdb->suppress_errors( true );
+		Relationship::get_relationship( $original_id )->do_save();
+		$wpdb->suppress_errors( $suppress );
+
+		$this->assertSame( 'default', $this->get_rows( $original_id )[0]['media_context'] );
+		$this->assertSame( 'e_sepia', $this->get_rows( $original_id )[0]['transformations'] );
+		$this->assertSame( 'e_grayscale', $this->get_rows( $other_id )[0]['transformations'] );
+	}
+
+	/**
+	 * WPML language codes can have uppercase letters, e.g. in custom languages of older versions.
+	 * The media context is lowercase.
+	 *
+	 * @return void
+	 */
+	public function test_lookup_ignores_the_case_of_the_language_code() {
+		$original_id = $this->create_attachment();
+		$this->set_language( $original_id, 1, 'pt-BR' );
+		$this->add_relation( $original_id, 'original.jpg', 'pt-br' );
+		$this->language = 'fr';
+
+		$this->assertSame( 'pt-br', Utils::get_media_context( $original_id ) );
+		$this->assertSame( array( array( $original_id, 'pt-br' ) ), $this->query_relations( array( 'original.jpg' ) ) );
 	}
 
 	/**
