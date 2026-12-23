@@ -804,6 +804,112 @@ class Test_WPML_Untranslated_Media extends WP_UnitTestCase {
 	}
 
 	/**
+	 * The cleanup of an attachment flushes the caches, including the delivery lookups, only after the
+	 * other relationship saves, as their pending changes are only in the cache until then.
+	 *
+	 * @return void
+	 */
+	public function test_pending_changes_survive_the_cleanup_of_another_attachment() {
+		$first_id  = $this->create_attachment();
+		$second_id = $this->create_attachment();
+		$this->set_language( $first_id, 1, 'en' );
+		$this->set_language( $second_id, 2, 'en' );
+		$this->add_relation( $first_id, 'first.jpg', 'en', 'e_sepia' );
+		$this->add_relation( $first_id, 'first.jpg', 'fr', 'e_sepia' );
+		$this->add_relation( $second_id, 'second.jpg', 'en', 'e_sepia' );
+		$this->language = 'en';
+
+		// Only the relationship callbacks run on shutdown, with the real cache flush handler.
+		remove_all_actions( 'shutdown' );
+		remove_all_actions( 'cloudinary_flush_cache' );
+		add_action( 'cloudinary_flush_cache', array( $this->get_delivery( new Test_WPML_Untranslated_Media_Sync() ), 'do_clear_cache' ) );
+
+		$first                  = Relationship::get_relationship( $first_id );
+		$first->transformations = 'e_grayscale';
+		$first->save();
+		$second                  = Relationship::get_relationship( $second_id );
+		$second->transformations = 'e_blur';
+		$second->save();
+		wp_cache_add( 'lookup', array( 'deleted relation' ), 'cld_delivery' );
+
+		do_action( 'shutdown' );
+
+		$this->assertSame( array( 'en' => 'e_grayscale' ), array_column( $this->get_rows( $first_id ), 'transformations', 'media_context' ) );
+		$this->assertSame( array( 'en' => 'e_blur' ), array_column( $this->get_rows( $second_id ), 'transformations', 'media_context' ) );
+		$this->assertFalse( wp_cache_get( 'lookup', 'cld_delivery' ) );
+		$this->assertFalse( has_action( 'shutdown', array( Relationship::class, 'flush_cache_after_saves' ) ) );
+	}
+
+	/**
+	 * The insert orders of a relation in the own language and an older relation.
+	 *
+	 * @return array
+	 */
+	public function data_insert_orders() {
+		return array(
+			'own first'   => array( array( 'en', 'fr' ) ),
+			'older first' => array( array( 'fr', 'en' ) ),
+		);
+	}
+
+	/**
+	 * Preloading the relations of an attachment in its own context selects the relation get_data()
+	 * selects, whatever the order of the relations.
+	 *
+	 * @dataProvider data_insert_orders
+	 *
+	 * @param string[] $contexts The contexts of the relations, in insert order.
+	 *
+	 * @return void
+	 */
+	public function test_preload_selects_the_relation_of_the_own_context( $contexts ) {
+		$original_id = $this->create_attachment();
+		$this->set_language( $original_id, 1, 'en' );
+		foreach ( $contexts as $context ) {
+			$this->add_relation( $original_id, 'original.jpg', $context, 'e_' . $context );
+		}
+
+		foreach ( array( 'en', 'fr' ) as $language ) {
+			wp_cache_flush();
+			$this->language = $language;
+			Relationship::preload( array( $original_id ) );
+
+			$this->assertSame( 'en', ( new Relationship( $original_id ) )->media_context, $language );
+		}
+	}
+
+	/**
+	 * An older relation in the cache, e.g. from a previous version of the plugin, doesn't make the
+	 * cleanup delete the relation of the own context.
+	 *
+	 * @return void
+	 */
+	public function test_cleanup_keeps_the_own_relation_when_an_older_one_is_cached() {
+		$original_id = $this->create_attachment();
+		$this->set_language( $original_id, 1, 'en' );
+		$this->add_relation( $original_id, 'original.jpg', 'en', 'e_sepia' );
+		$this->add_relation( $original_id, 'original.jpg', 'fr', 'e_grayscale' );
+		$rows = array_column( $this->get_rows( $original_id ), null, 'media_context' );
+		$this->language = 'en';
+
+		Relationship::set_cache( $original_id, 'en', $rows['fr'] );
+		$relationship                  = new Relationship( $original_id );
+		$relationship->transformations = 'e_blur';
+		$relationship->do_save();
+
+		// The change went to the cached relation, which isn't used; the relation of the own context stays.
+		$this->assertSame(
+			array(
+				'en' => 'e_sepia',
+				'fr' => 'e_blur',
+			),
+			array_column( $this->get_rows( $original_id ), 'transformations', 'media_context' )
+		);
+		// The next request reads the relation of the own context.
+		$this->assertSame( 'en', ( new Relationship( $original_id ) )->media_context );
+	}
+
+	/**
 	 * Replacing an older relation of an attachment doesn't change the relations of a translation
 	 * that shares the file.
 	 *
