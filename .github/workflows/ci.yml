@@ -151,8 +151,10 @@ jobs:
       # .wp-env.ci.json omits the HTTPS URLs and the proxy lifecycle script
       # that .wp-env.json uses for local development. Runners have no local CA
       # and no proxy container, so they serve the site over plain HTTP.
+      # The script retries the start, because the runner's DNS resolver
+      # sometimes fails for a few seconds while wp-env downloads images.
       - name: Start wp-env
-        run: npx wp-env start --config .wp-env.ci.json
+        run: .github/scripts/wp-env-start.sh --config .wp-env.ci.json
 
       - name: Run unit tests
         run: npx wp-env run tests-cli --config .wp-env.ci.json --env-cwd="wp-content/plugins/$(basename "$PWD")" vendor/bin/phpunit
@@ -217,12 +219,15 @@ jobs:
       # background while the browser install and asset build proceed, then
       # wait for it. All of this has to live in one step because `wait` only
       # sees children of the same shell. wp-env output goes to a file and is
-      # printed afterwards so the interleaved log stays readable.
+      # printed afterwards so the interleaved log stays readable. The script
+      # retries the start on transient DNS failures (see the unit job); its
+      # attempt messages are workflow commands, so they show as annotations
+      # when the log is printed.
       - name: Start wp-env, install browsers, build assets
         env:
           PLAYWRIGHT_CACHE_HIT: ${{ steps.playwright-cache.outputs.cache-hit }}
         run: |
-          npx wp-env start --config .wp-env.ci.json > wp-env-start.log 2>&1 &
+          .github/scripts/wp-env-start.sh --config .wp-env.ci.json > wp-env-start.log 2>&1 &
           wp_env_pid=$!
 
           if [ "$PLAYWRIGHT_CACHE_HIT" = "true" ]; then
