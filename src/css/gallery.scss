@@ -37,6 +37,20 @@
 	justify-content: center;
 }
 
+.cld-gallery-video {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 8px;
+	margin-bottom: 8px;
+
+	&__name {
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+	}
+}
+
 /* stylelint-disable selector-class-pattern */
 .components-placeholder__fieldset {
 	justify-content: start;

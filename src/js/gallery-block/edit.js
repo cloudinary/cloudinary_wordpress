@@ -12,10 +12,12 @@ import { __ } from '@wordpress/i18n';
 import apiFetch from '@wordpress/api-fetch';
 import { Spinner } from '@wordpress/components';
 import '@wordpress/components/build-style/style.css';
+import { useDispatch } from '@wordpress/data';
 import { useEffect, useMemo, useRef, useState } from '@wordpress/element';
 import {
 	InspectorControls,
 	MediaPlaceholder,
+	store as blockEditorStore,
 	useBlockProps,
 } from '@wordpress/block-editor';
 
@@ -27,10 +29,13 @@ import Controls from './controls';
 import { ALLOWED_MEDIA_TYPES } from './options';
 import {
 	generateId,
+	isVideo,
+	keepVideos,
 	parseCustomSettings,
 	setupAttributesForRendering,
 	showNotice,
 } from './utils';
+import { AddVideoButton, VideosPanel } from './videos';
 
 const dot = new Dot( '_' );
 
@@ -89,6 +94,8 @@ const Edit = ( { setAttributes, attributes, isSelected } ) => {
 	const [ errorMessage, setErrorMessage ] = useState( null );
 	const [ loading, setLoading ] = useState( false );
 	const containerRef = useRef( null );
+	const { __unstableMarkLastChangeAsPersistent: markAsUndoLevel } =
+		useDispatch( blockEditorStore );
 
 	const preparedAttributes = useMemo( () => {
 		// Do not override block settings with defaults on existing ones.
@@ -109,27 +116,45 @@ const Edit = ( { setAttributes, attributes, isSelected } ) => {
 		return { ...attributes, ...defaultAttrs };
 	}, [ attributes ] );
 
-	const getAttachmentIds = useMemo( () => {
-		if ( ! attributes.selectedImages.length ) {
-			return [];
-		}
+	// The image picker only handles images; the videos are kept in onSelect.
+	const imageIds = useMemo(
+		() =>
+			attributes.selectedImages
+				.filter( ( asset ) => ! isVideo( asset ) )
+				.map( ( { attachmentId } ) => ( { id: attachmentId } ) ),
+		[ attributes ]
+	);
 
-		return attributes.selectedImages.map( ( { attachmentId } ) => ( {
-			id: attachmentId,
-		} ) );
-	}, [ attributes ] );
+	/**
+	 * Update the gallery assets, as an undo level of its own.
+	 *
+	 * The editor merges consecutive changes of the same attribute, so undoing
+	 * the last one would otherwise undo them all.
+	 *
+	 * @param {Object[]} selectedImages The new gallery assets.
+	 */
+	const updateAssets = ( selectedImages ) => {
+		setAttributes( { selectedImages } );
+		markAsUndoLevel?.();
+	};
 
-	const onSelect = async ( images ) => {
+	/**
+	 * Load the gallery assets of the picked media, and update the gallery.
+	 *
+	 * @param {Object[]}                       media  The picked media.
+	 * @param {(assets: Object[]) => Object[]} update Returns the new gallery assets from the loaded ones.
+	 */
+	const loadAssets = async ( media, update ) => {
 		setLoading( true );
 
 		try {
-			const selectedImages = await apiFetch( {
+			const assets = await apiFetch( {
 				path: CLD_REST_ENDPOINT + '/image_data',
 				method: 'POST',
-				data: { images },
+				data: { images: media.map( ( { id } ) => ( { id } ) ) },
 			} );
 
-			setAttributes( { selectedImages } );
+			updateAssets( update( assets ) );
 		} catch {
 			setLoading( false );
 
@@ -141,6 +166,37 @@ const Edit = ( { setAttributes, attributes, isSelected } ) => {
 			);
 		}
 	};
+
+	const onSelect = ( images ) =>
+		loadAssets( images, ( assets ) =>
+			keepVideos( attributes.selectedImages, assets )
+		);
+
+	const onSelectVideos = ( videos ) => {
+		const added = videos.filter(
+			( { id } ) =>
+				! attributes.selectedImages.some(
+					( { attachmentId } ) =>
+						Number( attachmentId ) === Number( id )
+				)
+		);
+
+		if ( added.length ) {
+			loadAssets( added, ( assets ) => {
+				// None of them could be loaded, e.g. their upload to Cloudinary failed.
+				if ( ! assets.length ) {
+					throw new Error( 'No gallery assets' );
+				}
+
+				return [ ...attributes.selectedImages, ...assets ];
+			} );
+		}
+	};
+
+	const onRemoveVideo = ( video ) =>
+		updateAssets(
+			attributes.selectedImages.filter( ( asset ) => asset !== video )
+		);
 
 	useEffect( () => {
 		if ( errorMessage ) {
@@ -276,12 +332,13 @@ const Edit = ( { setAttributes, attributes, isSelected } ) => {
 						icon="format-gallery"
 						disableMediaButtons={ hasImages && ! isSelected }
 						allowedTypes={ ALLOWED_MEDIA_TYPES }
-						addToGallery={ hasImages }
+						addToGallery={ !! imageIds.length }
 						isAppender={ hasImages }
 						onSelect={ ( images ) => onSelect( images ) }
-						value={ getAttachmentIds }
+						value={ imageIds }
 						multiple
 					>
+						<AddVideoButton onSelect={ onSelectVideos } />
 						{ loading && (
 							<div className="loading-spinner-container">
 								<Spinner />
@@ -291,6 +348,10 @@ const Edit = ( { setAttributes, attributes, isSelected } ) => {
 				</div>
 			</>
 			<InspectorControls>
+				<VideosPanel
+					assets={ attributes.selectedImages }
+					onRemove={ onRemoveVideo }
+				/>
 				<Controls
 					attributes={ attributes }
 					setAttributes={ setAttributes }
