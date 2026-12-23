@@ -162,7 +162,7 @@ class Test_Gallery_Contextualize_Asset extends WP_UnitTestCase {
 	}
 
 	/**
-	 * WPML returns null for an attachment without a translation; the original asset is kept.
+	 * Without a contextualized attachment (the filter returns null), the original asset is kept.
 	 *
 	 * @return void
 	 */
