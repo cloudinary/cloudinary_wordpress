@@ -315,6 +315,34 @@ class Test_Gallery_Image_Data extends WP_UnitTestCase {
 	}
 
 	/**
+	 * 3D models are returned with their media type, so that the gallery widget doesn't treat them as images.
+	 *
+	 * @return void
+	 */
+	public function test_3d_model_is_returned_with_its_media_type() {
+		$model_id = $this->create_image( 0, 'model' );
+		wp_update_post(
+			array(
+				'ID'             => $model_id,
+				'post_mime_type' => \Cloudinary\Media\Gallery::GALLERY_GLB_MIME_TYPE,
+			)
+		);
+
+		wp_set_current_user( self::$author_id );
+
+		$this->assertSame(
+			array(
+				array(
+					'attachmentId' => $model_id,
+					'publicId'     => 'model',
+					'mediaType'    => '3d',
+				),
+			),
+			$this->gallery->get_image_data( array( array( 'id' => $model_id ) ), true )
+		);
+	}
+
+	/**
 	 * Videos get the same access checks as images.
 	 *
 	 * @return void

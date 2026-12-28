@@ -412,8 +412,9 @@ class Gallery extends Settings_Component {
 			$data['publicId'] = $this->media->get_public_id( $image_id, true );
 
 			// The gallery widget treats an asset as an image unless told otherwise.
-			if ( 0 === strpos( (string) get_post_mime_type( $image_id ), 'video/' ) ) {
-				$data['mediaType'] = 'video';
+			$media_type = $this->get_widget_media_type( $image_id );
+			if ( $media_type ) {
+				$data['mediaType'] = $media_type;
 			}
 
 			$transformations = $this->media->get_transformations( $image_id );
@@ -426,6 +427,23 @@ class Gallery extends Settings_Component {
 		}
 
 		return $image_data;
+	}
+
+	/**
+	 * Get the gallery widget media type of an attachment.
+	 *
+	 * @param int $attachment_id The attachment ID.
+	 *
+	 * @return string|null The media type, or null for images, which are the widget's default.
+	 */
+	protected function get_widget_media_type( $attachment_id ) {
+		$mime_type = (string) get_post_mime_type( $attachment_id );
+
+		if ( self::GALLERY_GLB_MIME_TYPE === $mime_type ) {
+			return '3d';
+		}
+
+		return 0 === strpos( $mime_type, 'video/' ) ? 'video' : null;
 	}
 
 	/**
@@ -628,12 +646,10 @@ class Gallery extends Settings_Component {
 				continue;
 			}
 
-			// Initialize 3D model support.
-			if ( self::GALLERY_GLB_MIME_TYPE === get_post_mime_type( $attachment['attachmentId'] ) ) {
-				$attachment['mediaType'] = '3d';
-			} elseif ( 0 === strpos( (string) get_post_mime_type( $attachment['attachmentId'] ), 'video/' ) ) {
-				// Also covers videos saved in a block without their media type.
-				$attachment['mediaType'] = 'video';
+			// Also covers 3D models and videos saved in a block without their media type.
+			$media_type = $this->get_widget_media_type( $attachment['attachmentId'] );
+			if ( $media_type ) {
+				$attachment['mediaType'] = $media_type;
 			}
 
 			$transformations = $this->media->get_transformations( $attachment['attachmentId'] );
@@ -706,8 +722,8 @@ class Gallery extends Settings_Component {
 		$attachment['attachmentId'] = $contextualized_id;
 		$attachment['publicId']     = $this->media->get_public_id( $contextualized_id, true );
 
-		// The stored transformations belong to the original attachment; they get rebuilt for the new one.
-		unset( $attachment['transformation'] );
+		// The stored transformations and media type belong to the original attachment; they get rebuilt for the new one.
+		unset( $attachment['transformation'], $attachment['mediaType'] );
 
 		return $attachment;
 	}

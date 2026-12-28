@@ -254,6 +254,31 @@ class Test_Gallery_Contextualize_Asset extends WP_UnitTestCase {
 
 		$this->assertSame( 'video', $assets[0]['mediaType'] );
 	}
+
+	/**
+	 * The stored media type of a video doesn't leak to a contextualized attachment that is an image.
+	 *
+	 * @return void
+	 */
+	public function test_stored_media_type_dropped_for_contextualized_image() {
+		$this->contextualize_to( $this->translated_id );
+		$gallery = $this->get_gallery(
+			array(
+				$this->original_id   => 'original',
+				$this->translated_id => 'translated',
+			)
+		);
+
+		$asset = array_merge( $this->get_asset(), array( 'mediaType' => 'video' ) );
+
+		$this->assertSame(
+			array(
+				'attachmentId' => $this->translated_id,
+				'publicId'     => 'translated',
+			),
+			$gallery->contextualize_asset( $asset )
+		);
+	}
 }
 
 /**
