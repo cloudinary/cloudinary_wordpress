@@ -1,6 +1,8 @@
 /**
  * WordPress dependencies
  */
+import { speak } from '@wordpress/a11y';
+import { useEffect, useRef } from '@wordpress/element';
 import { __, sprintf } from '@wordpress/i18n';
 import { Button, PanelBody } from '@wordpress/components';
 import { MediaUpload, MediaUploadCheck } from '@wordpress/block-editor';
@@ -48,9 +50,41 @@ export const AddVideoButton = ( { onSelect } ) => (
  * @param {Object}                  props          The component props.
  * @param {Object[]}                props.assets   The gallery assets.
  * @param {(video: Object) => void} props.onRemove Called with the asset to remove.
+ * @param {() => void}              props.onEmpty  Called once the last video is removed, to move the focus.
  */
-export const VideosPanel = ( { assets, onRemove } ) => {
+export const VideosPanel = ( { assets, onRemove, onEmpty } ) => {
 	const videos = assets.filter( isVideo );
+	const listRef = useRef( null );
+	const removedIndex = useRef( null );
+
+	// The focused button goes away with its video, so move the focus to the
+	// button that takes its place, or to the last one.
+	useEffect( () => {
+		if ( null === removedIndex.current ) {
+			return;
+		}
+
+		const index = Math.min( removedIndex.current, videos.length - 1 );
+		removedIndex.current = null;
+
+		if ( index < 0 ) {
+			onEmpty();
+		} else {
+			listRef.current?.querySelectorAll( 'button' )[ index ]?.focus();
+		}
+	}, [ videos.length, onEmpty ] );
+
+	const remove = ( video, index, name ) => {
+		removedIndex.current = index;
+		onRemove( video );
+		speak(
+			sprintf(
+				/* translators: %s: video name. */
+				__( 'Video removed: %s', 'cloudinary' ),
+				name
+			)
+		);
+	};
 
 	if ( ! videos.length ) {
 		return null;
@@ -58,32 +92,36 @@ export const VideosPanel = ( { assets, onRemove } ) => {
 
 	return (
 		<PanelBody title={ __( 'Videos', 'cloudinary' ) }>
-			{ videos.map( ( video, index ) => {
-				const name = String( video.publicId ).split( '/' ).pop();
+			{ /* Safari doesn't expose a list without bullets as one, unless it has the role. */ }
+			{ /* eslint-disable-next-line jsx-a11y/no-redundant-roles */ }
+			<ul ref={ listRef } role="list" className="cld-gallery-videos">
+				{ videos.map( ( video, index ) => {
+					const name = String( video.publicId ).split( '/' ).pop();
 
-				return (
-					<div
-						key={ `${ video.attachmentId }-${ index }` }
-						className="cld-gallery-video"
-					>
-						<span className="cld-gallery-video__name">
-							{ name }
-						</span>
-						<Button
-							isDestructive
-							variant="link"
-							onClick={ () => onRemove( video ) }
-							aria-label={ sprintf(
-								/* translators: %s: video name. */
-								__( 'Remove video: %s', 'cloudinary' ),
-								name
-							) }
+					return (
+						<li
+							key={ `${ video.attachmentId }-${ index }` }
+							className="cld-gallery-video"
 						>
-							{ __( 'Remove', 'cloudinary' ) }
-						</Button>
-					</div>
-				);
-			} ) }
+							<span className="cld-gallery-video__name">
+								{ name }
+							</span>
+							<Button
+								isDestructive
+								variant="link"
+								onClick={ () => remove( video, index, name ) }
+								aria-label={ sprintf(
+									/* translators: %s: video name. */
+									__( 'Remove video: %s', 'cloudinary' ),
+									name
+								) }
+							>
+								{ __( 'Remove', 'cloudinary' ) }
+							</Button>
+						</li>
+					);
+				} ) }
+			</ul>
 		</PanelBody>
 	);
 };

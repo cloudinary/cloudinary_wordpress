@@ -1,5 +1,6 @@
 <?php return array(
 	'dependencies' => array(
+		'wp-a11y',
 		'wp-api-fetch',
 		'wp-block-editor',
 		'wp-blocks',
@@ -9,5 +10,5 @@
 		'wp-element',
 		'wp-i18n'
 	),
-	'version' => '716629a57bc49e950a0a'
+	'version' => 'fe1445aeac335d86f8b4'
 );

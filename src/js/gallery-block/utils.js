@@ -112,6 +112,22 @@ export const keepVideos = ( previous, next ) => {
 	return merged;
 };
 
+/**
+ * Add assets to the end of the gallery, except the ones that are already in it.
+ *
+ * @param {Object[]} current The gallery assets.
+ * @param {Object[]} assets  The assets to add.
+ * @return {Object[]} The new gallery assets, or the current array if there is nothing to add.
+ */
+export const addAssets = ( current, assets ) => {
+	const added = assets.filter(
+		( asset ) =>
+			! current.some( ( item ) => isSameAttachment( item, asset ) )
+	);
+
+	return added.length ? [ ...current, ...added ] : current;
+};
+
 export const setupAttributesForRendering = ( attributes ) => {
 	const dot = new Dot( '_' );
 

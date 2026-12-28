@@ -12,7 +12,7 @@ import { __ } from '@wordpress/i18n';
 import apiFetch from '@wordpress/api-fetch';
 import { Spinner } from '@wordpress/components';
 import '@wordpress/components/build-style/style.css';
-import { useDispatch } from '@wordpress/data';
+import { useDispatch, useSelect } from '@wordpress/data';
 import { useEffect, useMemo, useRef, useState } from '@wordpress/element';
 import {
 	InspectorControls,
@@ -28,6 +28,7 @@ import '../../css/gallery.scss';
 import Controls from './controls';
 import { ALLOWED_MEDIA_TYPES } from './options';
 import {
+	addAssets,
 	generateId,
 	isVideo,
 	keepVideos,
@@ -90,10 +91,12 @@ const warnLibraryMissing = () => {
 // `Edit` in API v2, which produced containers named "undefined<id>".
 const CONTAINER_PREFIX = 'cld-gallery-';
 
-const Edit = ( { setAttributes, attributes, isSelected } ) => {
+const Edit = ( { setAttributes, attributes, isSelected, clientId } ) => {
 	const [ errorMessage, setErrorMessage ] = useState( null );
 	const [ loading, setLoading ] = useState( false );
 	const containerRef = useRef( null );
+	const blockRef = useRef( null );
+	const { getBlockAttributes } = useSelect( blockEditorStore );
 	const { __unstableMarkLastChangeAsPersistent: markAsUndoLevel } =
 		useDispatch( blockEditorStore );
 
@@ -141,8 +144,12 @@ const Edit = ( { setAttributes, attributes, isSelected } ) => {
 	/**
 	 * Load the gallery assets of the picked media, and update the gallery.
 	 *
-	 * @param {Object[]}                       media  The picked media.
-	 * @param {(assets: Object[]) => Object[]} update Returns the new gallery assets from the loaded ones.
+	 * Loading can take a while, as unsynced media is uploaded to Cloudinary, and
+	 * the gallery can change meanwhile. So the update gets the assets the gallery
+	 * has once the media is loaded, not the ones it had when it was picked.
+	 *
+	 * @param {Object[]}                                          media  The picked media.
+	 * @param {(current: Object[], assets: Object[]) => Object[]} update Returns the new gallery assets from the current and the loaded ones.
 	 */
 	const loadAssets = async ( media, update ) => {
 		setLoading( true );
@@ -154,7 +161,22 @@ const Edit = ( { setAttributes, attributes, isSelected } ) => {
 				data: { images: media.map( ( { id } ) => ( { id } ) ) },
 			} );
 
-			updateAssets( update( assets ) );
+			const current = getBlockAttributes( clientId )?.selectedImages;
+
+			// The block was removed meanwhile.
+			if ( ! current ) {
+				return;
+			}
+
+			const updated = update( current, assets );
+
+			// Without a change the preview doesn't render again, which ends the loading.
+			if ( updated === current ) {
+				setLoading( false );
+				return;
+			}
+
+			updateAssets( updated );
 		} catch {
 			setLoading( false );
 
@@ -167,10 +189,7 @@ const Edit = ( { setAttributes, attributes, isSelected } ) => {
 		}
 	};
 
-	const onSelect = ( images ) =>
-		loadAssets( images, ( assets ) =>
-			keepVideos( attributes.selectedImages, assets )
-		);
+	const onSelect = ( images ) => loadAssets( images, keepVideos );
 
 	const onSelectVideos = ( videos ) => {
 		const added = videos.filter(
@@ -182,13 +201,13 @@ const Edit = ( { setAttributes, attributes, isSelected } ) => {
 		);
 
 		if ( added.length ) {
-			loadAssets( added, ( assets ) => {
+			loadAssets( added, ( current, assets ) => {
 				// None of them could be loaded, e.g. their upload to Cloudinary failed.
 				if ( ! assets.length ) {
 					throw new Error( 'No gallery assets' );
 				}
 
-				return [ ...attributes.selectedImages, ...assets ];
+				return addAssets( current, assets );
 			} );
 		}
 	};
@@ -312,7 +331,7 @@ const Edit = ( { setAttributes, attributes, isSelected } ) => {
 		setAttributes( preparedAttributes );
 	}, [ preparedAttributes, setAttributes ] );
 
-	const blockProps = useBlockProps();
+	const blockProps = useBlockProps( { ref: blockRef } );
 
 	return (
 		<div { ...blockProps }>
@@ -351,6 +370,7 @@ const Edit = ( { setAttributes, attributes, isSelected } ) => {
 				<VideosPanel
 					assets={ attributes.selectedImages }
 					onRemove={ onRemoveVideo }
+					onEmpty={ () => blockRef.current?.focus() }
 				/>
 				<Controls
 					attributes={ attributes }
