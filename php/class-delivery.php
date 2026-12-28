@@ -1452,7 +1452,18 @@ class Delivery implements Setup {
 			'resource_type' => $resource_type,
 		);
 
-		$tag_element['atts']['data-public-id'] = $this->plugin->get_component( 'connect' )->api->get_public_id( $tag_element['id'], $args, $public_id );
+		$public_id = $this->plugin->get_component( 'connect' )->api->get_public_id( $tag_element['id'], $args, $public_id );
+
+		// An image tag of a preview only type (i.e PDF) shows its image preview, so the loader must ask for an image format, never the file's own.
+		if ( 'image' === $tag_element['type'] && $this->media->is_preview_only( $tag_element['id'] ) ) {
+			$file_format = Utils::pathinfo( get_attached_file( $tag_element['id'] ), PATHINFO_EXTENSION );
+			if ( substr( $public_id, - strlen( '.' . $file_format ) ) === '.' . $file_format ) {
+				$public_id = substr( $public_id, 0, - strlen( '.' . $file_format ) );
+			}
+			$public_id .= '.' . $this->media->get_converted_format( $file_format );
+		}
+
+		$tag_element['atts']['data-public-id'] = $public_id;
 
 		return $tag_element;
 	}
@@ -1650,16 +1661,22 @@ class Delivery implements Setup {
 			if ( ! empty( $merged_transformations ) ) {
 				$tag_element['transformations'] = $this->media->get_transformations_from_string( $merged_transformations, $tag_element['type'] );
 			}
+			$format = $item['format'];
+			// An image tag of a preview only type (i.e PDF) shows its image preview, so it's delivered in an image format, never the file's own.
+			if ( 'image' === $tag_element['type'] && $this->media->is_preview_only( $item['post_id'] ) ) {
+				$format = $this->media->get_converted_format( $format );
+			}
 			// Get the public ID and append the extension if it's missing.
 			$public_id = $item['public_id'];
-			if ( strrchr( $public_id, '.' ) !== '.' . $item['format'] ) {
-				$public_id .= '.' . $item['format'];
+			if ( strrchr( $public_id, '.' ) === '.' . $item['format'] ) {
+				$public_id = substr( $public_id, 0, - strlen( '.' . $item['format'] ) );
 			}
+			$public_id                   .= '.' . $format;
 			$tag_element['id']            = (int) $item['post_id'];
 			$tag_element['width']         = ! empty( $attributes['width'] ) ? $attributes['width'] : $item['width'];
 			$tag_element['height']        = ! empty( $attributes['height'] ) ? $attributes['height'] : $item['height'];
 			$attributes['data-public-id'] = $public_id;
-			$tag_element['format']        = $item['format'];
+			$tag_element['format']        = $format;
 
 			if ( in_array( $tag_element['tag'], array( 'img', 'source' ), true ) ) {
 				// Check if this is a crop or a scale.
@@ -1899,8 +1916,14 @@ class Delivery implements Setup {
 	 * @return bool
 	 */
 	protected function has_custom_transformations( $url, $attachment_id ) {
-		$type     = $this->media->get_resource_type( $attachment_id );
-		$expected = $this->media->get_transformations_from_string( (string) $this->media->cloudinary_url( $attachment_id ), $type );
+		$type = $this->media->get_resource_type( $attachment_id );
+		if ( $this->media->is_preview_only( $attachment_id ) ) {
+			// The URL is the image preview of a preview only type (i.e PDF), with the image defaults its file URL doesn't have.
+			$transformations = $this->media->get_preview_transformations( $attachment_id );
+			$expected        = $this->media->get_transformations_from_string( API::generate_transformation_string( $transformations, $type ), $type );
+		} else {
+			$expected = $this->media->get_transformations_from_string( (string) $this->media->cloudinary_url( $attachment_id ), $type );
+		}
 
 		foreach ( $this->media->get_transformations_from_string( $url, $type ) as $transformation ) {
 			// Loose comparison, so the order of the parameters doesn't matter.
