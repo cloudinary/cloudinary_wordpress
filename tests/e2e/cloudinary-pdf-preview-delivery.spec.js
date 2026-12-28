@@ -241,14 +241,18 @@ test.describe( 'Cloudinary PDF preview delivery', { tag: '@serial' }, () => {
 			const src = await img.getAttribute( 'src' );
 			expectCloudinaryUrl( src, cloudName );
 
-			// A blocked response would leave the browser's broken image.
+			// A blocked response would leave the browser's broken image. Cloudinary derives each preview size on
+			// its first request, which can be slow for a fresh upload.
 			await expect
 				.poll(
 					() =>
 						img.evaluate(
 							( el ) => el.complete && el.naturalWidth
 						),
-					{ message: `${ src } should load as an image` }
+					{
+						message: `${ src } should load as an image`,
+						timeout: 30_000,
+					}
 				)
 				.toBeGreaterThan( 0 );
 			expect(

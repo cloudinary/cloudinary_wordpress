@@ -155,6 +155,109 @@ class Test_Media_Preview_Only_Url extends WP_UnitTestCase {
 	}
 
 	/**
+	 * The default transformations filter keeps getting the attachment ID for a preview, as documented, even though
+	 * the preview gets the image defaults.
+	 *
+	 * @return void
+	 */
+	public function test_default_transformations_filter_gets_the_attachment_id_for_previews() {
+		$media  = $this->get_media();
+		$pdf_id = $this->create_attachment( 'leaflet.pdf', 'application/pdf' );
+		$seen   = array();
+		$spy    = function ( $apply, $attachment_id_type ) use ( &$seen ) {
+			$seen[] = $attachment_id_type;
+
+			return $apply;
+		};
+		add_filter( 'cloudinary_apply_default_transformations', $spy, 10, 2 );
+
+		$path = $this->get_path( $media->cloudinary_url( $pdf_id, array( 212, 299 ), array(), 'leaflet' ) );
+
+		remove_filter( 'cloudinary_apply_default_transformations', $spy, 10 );
+		$this->assertContains( $pdf_id, $seen );
+		$this->assertNotContains( 'image', $seen );
+		$this->assertStringContainsString( 'f_auto', $path );
+	}
+
+	/**
+	 * Only public (upload) delivery has sized URLs, so a private PDF isn't delivered as an image preview.
+	 *
+	 * @return void
+	 */
+	public function test_only_public_previews_are_image_previews() {
+		$media      = $this->get_media();
+		$public_id  = $this->create_attachment( 'public.pdf', 'application/pdf' );
+		$private_id = $this->create_attachment( 'private.pdf', 'application/pdf' );
+		$media->update_post_meta( $private_id, \Cloudinary\Sync::META_KEYS['delivery'], 'private' );
+
+		$this->assertTrue( $media->is_image_preview( $public_id ) );
+		$this->assertFalse( $media->is_image_preview( $private_id ) );
+	}
+
+	/**
+	 * Build the tag element Delivery::standardize_tag() gets for an image tag of an attachment.
+	 *
+	 * @param int    $attachment_id The attachment ID.
+	 * @param string $public_id     The public ID.
+	 * @param string $format        The format.
+	 *
+	 * @return array
+	 */
+	protected function get_image_tag_element( $attachment_id, $public_id, $format ) {
+		return array(
+			'tag'                       => 'img',
+			'type'                      => 'image',
+			'id'                        => $attachment_id,
+			'width'                     => 212,
+			'height'                    => 299,
+			'format'                    => $format,
+			'transformations'           => array(),
+			'overwrite_transformations' => false,
+			'atts'                      => array(
+				'src'            => content_url( 'uploads/' . $public_id . '.jpg' ),
+				'width'          => 212,
+				'height'         => 299,
+				'data-public-id' => $public_id . '.' . $format,
+			),
+		);
+	}
+
+	/**
+	 * The final public ID of a PDF's image tag, which the lazy loader builds its URLs from, has an image extension.
+	 *
+	 * @return void
+	 */
+	public function test_pdf_image_tag_public_id_is_an_image() {
+		$delivery = new Test_Media_Preview_Only_Url_Delivery( \Cloudinary\get_plugin_instance() );
+		$delivery->set_media( $this->get_media() );
+		$pdf_id = $this->create_attachment( 'flyer.pdf', 'application/pdf' );
+
+		$tag = $delivery->standardize( $this->get_image_tag_element( $pdf_id, 'flyer', 'jpg' ) );
+
+		$this->assertSame( 'flyer/flyer.jpg', $tag['atts']['data-public-id'] );
+		$this->assertSame( 'jpg', $tag['atts']['data-format'] );
+		$this->assertStringEndsWith( '/flyer/flyer.jpg', $this->get_path( $tag['atts']['src'] ) );
+		$this->assertStringContainsString( 'f_auto', $tag['atts']['data-transformations'] );
+	}
+
+	/**
+	 * A private PDF has no sized URL to be an image preview, so its tag keeps the PDF's public ID, as its src does.
+	 *
+	 * @return void
+	 */
+	public function test_private_pdf_image_tag_keeps_its_public_id() {
+		$media    = $this->get_media();
+		$delivery = new Test_Media_Preview_Only_Url_Delivery( \Cloudinary\get_plugin_instance() );
+		$delivery->set_media( $media );
+		$pdf_id = $this->create_attachment( 'secret.pdf', 'application/pdf' );
+		$media->update_post_meta( $pdf_id, \Cloudinary\Sync::META_KEYS['delivery'], 'private' );
+
+		$tag = $delivery->standardize( $this->get_image_tag_element( $pdf_id, 'secret', 'pdf' ) );
+
+		$this->assertStringEndsWith( '.pdf', $tag['atts']['data-public-id'] );
+	}
+
+	/**
 	 * Get a Media component whose Cloudinary ID is stubbed, so image_downsize() can run without a sync.
 	 *
 	 * @return Test_Media_Preview_Only_Url_Media
@@ -242,5 +345,33 @@ class Test_Media_Preview_Only_Url_Media extends \Cloudinary\Media {
 	 */
 	public function cloudinary_id( $attachment_id ) {
 		return 'catalog';
+	}
+}
+
+/**
+ * Delivery with a settable media component and standardize_tag() exposed.
+ */
+class Test_Media_Preview_Only_Url_Delivery extends \Cloudinary\Delivery {
+
+	/**
+	 * Set the media component.
+	 *
+	 * @param \Cloudinary\Media $media The media component.
+	 *
+	 * @return void
+	 */
+	public function set_media( $media ) {
+		$this->media = $media;
+	}
+
+	/**
+	 * Expose standardize_tag().
+	 *
+	 * @param array $tag_element The tag element.
+	 *
+	 * @return array
+	 */
+	public function standardize( $tag_element ) {
+		return $this->standardize_tag( $tag_element );
 	}
 }

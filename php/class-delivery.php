@@ -1455,10 +1455,12 @@ class Delivery implements Setup {
 		$public_id = $this->plugin->get_component( 'connect' )->api->get_public_id( $tag_element['id'], $args, $public_id );
 
 		// An image tag of a preview only type (i.e PDF) shows its image preview, so the loader must ask for an image format, never the file's own.
-		if ( 'image' === $tag_element['type'] && $this->media->is_preview_only( $tag_element['id'] ) ) {
+		if ( 'image' === $tag_element['type'] && $this->media->is_image_preview( $tag_element['id'] ) ) {
 			$file_format = Utils::pathinfo( get_attached_file( $tag_element['id'] ), PATHINFO_EXTENSION );
-			if ( substr( $public_id, - strlen( '.' . $file_format ) ) === '.' . $file_format ) {
-				$public_id = substr( $public_id, 0, - strlen( '.' . $file_format ) );
+			$extension   = '.' . $file_format;
+			// The public ID's extension is Cloudinary's, which may differ in case from the file's.
+			if ( 0 === strcasecmp( substr( $public_id, - strlen( $extension ) ), $extension ) ) {
+				$public_id = substr( $public_id, 0, - strlen( $extension ) );
 			}
 			$public_id .= '.' . $this->media->get_converted_format( $file_format );
 		}
@@ -1663,7 +1665,7 @@ class Delivery implements Setup {
 			}
 			$format = $item['format'];
 			// An image tag of a preview only type (i.e PDF) shows its image preview, so it's delivered in an image format, never the file's own.
-			if ( 'image' === $tag_element['type'] && $this->media->is_preview_only( $item['post_id'] ) ) {
+			if ( 'image' === $tag_element['type'] && $this->media->is_image_preview( $item['post_id'] ) ) {
 				$format = $this->media->get_converted_format( $format );
 			}
 			// Get the public ID and append the extension if it's missing.
@@ -1917,7 +1919,7 @@ class Delivery implements Setup {
 	 */
 	protected function has_custom_transformations( $url, $attachment_id ) {
 		$type = $this->media->get_resource_type( $attachment_id );
-		if ( $this->media->is_preview_only( $attachment_id ) ) {
+		if ( $this->media->is_image_preview( $attachment_id ) ) {
 			// The URL is the image preview of a preview only type (i.e PDF), with the image defaults its file URL doesn't have.
 			$transformations = $this->media->get_preview_transformations( $attachment_id );
 			$expected        = $this->media->get_transformations_from_string( API::generate_transformation_string( $transformations, $type ), $type );
