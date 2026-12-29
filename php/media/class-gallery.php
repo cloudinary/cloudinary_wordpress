@@ -368,7 +368,7 @@ class Gallery extends Settings_Component {
 	/**
 	 * Fetches image public id and transformations.
 	 *
-	 * With access checks, for images the current user picked in the block editor, images that are not image
+	 * With access checks, for images the current user picked in the block editor, images that are not image or video
 	 * attachments, or that the user can't access, are skipped, and unsynced images are only uploaded if the
 	 * user can upload files. Without them, for images the site itself delivers (e.g. on WooCommerce product
 	 * pages, for any visitor), every image is used and unsynced ones are uploaded on demand.
@@ -410,7 +410,14 @@ class Gallery extends Settings_Component {
 			}
 			// If synced now, the ID will be available in the meta.
 			$data['publicId'] = $this->media->get_public_id( $image_id, true );
-			$transformations  = $this->media->get_transformations( $image_id );
+
+			// The gallery widget treats an asset as an image unless told otherwise.
+			$media_type = $this->get_widget_media_type( $image_id );
+			if ( $media_type ) {
+				$data['mediaType'] = $media_type;
+			}
+
+			$transformations = $this->media->get_transformations( $image_id );
 			if ( $transformations ) {
 				$data['transformation'] = array( 'transformation' => $transformations );
 			}
@@ -420,6 +427,23 @@ class Gallery extends Settings_Component {
 		}
 
 		return $image_data;
+	}
+
+	/**
+	 * Get the gallery widget media type of an attachment.
+	 *
+	 * @param int $attachment_id The attachment ID.
+	 *
+	 * @return string|null The media type, or null for images, which are the widget's default.
+	 */
+	protected function get_widget_media_type( $attachment_id ) {
+		$mime_type = (string) get_post_mime_type( $attachment_id );
+
+		if ( self::GALLERY_GLB_MIME_TYPE === $mime_type ) {
+			return '3d';
+		}
+
+		return 0 === strpos( $mime_type, 'video/' ) ? 'video' : null;
 	}
 
 	/**
@@ -443,20 +467,26 @@ class Gallery extends Settings_Component {
 	}
 
 	/**
-	 * Check if the current user can access an image in the gallery block.
+	 * Check if the current user can access an image or video in the gallery block.
 	 *
-	 * The image must be an image attachment, which is all the block accepts. The `image/` prefix also
+	 * The attachment must be an image or a video, which is all the gallery shows. The `image/` prefix also
 	 * covers 3D models (Gallery::GALLERY_GLB_MIME_TYPE), which the gallery supports: keep it as a prefix.
 	 *
 	 * Users who can upload files can pick any attachment in the Media Library, whatever post it's attached
-	 * to, so they can access any image. Other users can only access the images they can read.
+	 * to, so they can access any image or video. Other users can only access the ones they can read.
 	 *
 	 * @param int $image_id The attachment ID.
 	 *
 	 * @return bool
 	 */
 	protected function can_access_image( $image_id ) {
-		if ( 'attachment' !== get_post_type( $image_id ) || 0 !== strpos( (string) get_post_mime_type( $image_id ), 'image/' ) ) {
+		if ( 'attachment' !== get_post_type( $image_id ) ) {
+			return false;
+		}
+
+		$mime_type = (string) get_post_mime_type( $image_id );
+
+		if ( 0 !== strpos( $mime_type, 'image/' ) && 0 !== strpos( $mime_type, 'video/' ) ) {
 			return false;
 		}
 
@@ -616,9 +646,10 @@ class Gallery extends Settings_Component {
 				continue;
 			}
 
-			// Initialize 3D model support.
-			if ( self::GALLERY_GLB_MIME_TYPE === get_post_mime_type( $attachment['attachmentId'] ) ) {
-				$attachment['mediaType'] = '3d';
+			// Also covers 3D models and videos saved in a block without their media type.
+			$media_type = $this->get_widget_media_type( $attachment['attachmentId'] );
+			if ( $media_type ) {
+				$attachment['mediaType'] = $media_type;
 			}
 
 			$transformations = $this->media->get_transformations( $attachment['attachmentId'] );
@@ -691,8 +722,8 @@ class Gallery extends Settings_Component {
 		$attachment['attachmentId'] = $contextualized_id;
 		$attachment['publicId']     = $this->media->get_public_id( $contextualized_id, true );
 
-		// The stored transformations belong to the original attachment; they get rebuilt for the new one.
-		unset( $attachment['transformation'] );
+		// The stored transformations and media type belong to the original attachment; they get rebuilt for the new one.
+		unset( $attachment['transformation'], $attachment['mediaType'] );
 
 		return $attachment;
 	}
