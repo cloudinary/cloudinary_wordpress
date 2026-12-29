@@ -23,11 +23,31 @@ class Test_Media_Asset_Reuse extends WP_UnitTestCase {
 	const PUBLIC_ID = 'folder/sample';
 
 	/**
-	 * Remove the filter create_attachment() leaves on.
+	 * The base URL of the media component before the test.
+	 *
+	 * @var string|null
+	 */
+	protected $previous_base_url;
+
+	/**
+	 * Set the base URL, which is only known once an account is connected.
+	 *
+	 * @return void
+	 */
+	public function set_up() {
+		parent::set_up();
+
+		$this->previous_base_url     = $this->get_media()->base_url;
+		$this->get_media()->base_url = 'https://res.cloudinary.com';
+	}
+
+	/**
+	 * Restore the base URL, and remove the filter create_attachment() leaves on.
 	 *
 	 * @return void
 	 */
 	public function tear_down() {
+		$this->get_media()->base_url = $this->previous_base_url;
 		remove_filter( 'cloudinary_upload_sync_enabled', '__return_false' );
 
 		parent::tear_down();
