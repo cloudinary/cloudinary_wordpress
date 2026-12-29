@@ -12,10 +12,12 @@ import { __ } from '@wordpress/i18n';
 import apiFetch from '@wordpress/api-fetch';
 import { Spinner } from '@wordpress/components';
 import '@wordpress/components/build-style/style.css';
+import { useDispatch, useSelect } from '@wordpress/data';
 import { useEffect, useMemo, useRef, useState } from '@wordpress/element';
 import {
 	InspectorControls,
 	MediaPlaceholder,
+	store as blockEditorStore,
 	useBlockProps,
 } from '@wordpress/block-editor';
 
@@ -26,11 +28,15 @@ import '../../css/gallery.scss';
 import Controls from './controls';
 import { ALLOWED_MEDIA_TYPES } from './options';
 import {
+	addAssets,
 	generateId,
+	isVideo,
+	keepVideos,
 	parseCustomSettings,
 	setupAttributesForRendering,
 	showNotice,
 } from './utils';
+import { AddVideoButton, VideosPanel } from './videos';
 
 const dot = new Dot( '_' );
 
@@ -85,10 +91,14 @@ const warnLibraryMissing = () => {
 // `Edit` in API v2, which produced containers named "undefined<id>".
 const CONTAINER_PREFIX = 'cld-gallery-';
 
-const Edit = ( { setAttributes, attributes, isSelected } ) => {
+const Edit = ( { setAttributes, attributes, isSelected, clientId } ) => {
 	const [ errorMessage, setErrorMessage ] = useState( null );
 	const [ loading, setLoading ] = useState( false );
 	const containerRef = useRef( null );
+	const blockRef = useRef( null );
+	const { getBlockAttributes } = useSelect( blockEditorStore );
+	const { __unstableMarkLastChangeAsPersistent: markAsUndoLevel } =
+		useDispatch( blockEditorStore );
 
 	const preparedAttributes = useMemo( () => {
 		// Do not override block settings with defaults on existing ones.
@@ -109,27 +119,64 @@ const Edit = ( { setAttributes, attributes, isSelected } ) => {
 		return { ...attributes, ...defaultAttrs };
 	}, [ attributes ] );
 
-	const getAttachmentIds = useMemo( () => {
-		if ( ! attributes.selectedImages.length ) {
-			return [];
-		}
+	// The image picker only handles images; the videos are kept in onSelect.
+	const imageIds = useMemo(
+		() =>
+			attributes.selectedImages
+				.filter( ( asset ) => ! isVideo( asset ) )
+				.map( ( { attachmentId } ) => ( { id: attachmentId } ) ),
+		[ attributes ]
+	);
 
-		return attributes.selectedImages.map( ( { attachmentId } ) => ( {
-			id: attachmentId,
-		} ) );
-	}, [ attributes ] );
+	/**
+	 * Update the gallery assets, as an undo level of its own.
+	 *
+	 * The editor merges consecutive changes of the same attribute, so undoing
+	 * the last one would otherwise undo them all.
+	 *
+	 * @param {Object[]} selectedImages The new gallery assets.
+	 */
+	const updateAssets = ( selectedImages ) => {
+		setAttributes( { selectedImages } );
+		markAsUndoLevel?.();
+	};
 
-	const onSelect = async ( images ) => {
+	/**
+	 * Load the gallery assets of the picked media, and update the gallery.
+	 *
+	 * Loading can take a while, as unsynced media is uploaded to Cloudinary, and
+	 * the gallery can change meanwhile. So the update gets the assets the gallery
+	 * has once the media is loaded, not the ones it had when it was picked.
+	 *
+	 * @param {Object[]}                                          media  The picked media.
+	 * @param {(current: Object[], assets: Object[]) => Object[]} update Returns the new gallery assets from the current and the loaded ones.
+	 */
+	const loadAssets = async ( media, update ) => {
 		setLoading( true );
 
 		try {
-			const selectedImages = await apiFetch( {
+			const assets = await apiFetch( {
 				path: CLD_REST_ENDPOINT + '/image_data',
 				method: 'POST',
-				data: { images },
+				data: { images: media.map( ( { id } ) => ( { id } ) ) },
 			} );
 
-			setAttributes( { selectedImages } );
+			const current = getBlockAttributes( clientId )?.selectedImages;
+
+			// The block was removed meanwhile.
+			if ( ! current ) {
+				return;
+			}
+
+			const updated = update( current, assets );
+
+			// Without a change the preview doesn't render again, which ends the loading.
+			if ( updated === current ) {
+				setLoading( false );
+				return;
+			}
+
+			updateAssets( updated );
 		} catch {
 			setLoading( false );
 
@@ -141,6 +188,34 @@ const Edit = ( { setAttributes, attributes, isSelected } ) => {
 			);
 		}
 	};
+
+	const onSelect = ( images ) => loadAssets( images, keepVideos );
+
+	const onSelectVideos = ( videos ) => {
+		const added = videos.filter(
+			( { id } ) =>
+				! attributes.selectedImages.some(
+					( { attachmentId } ) =>
+						Number( attachmentId ) === Number( id )
+				)
+		);
+
+		if ( added.length ) {
+			loadAssets( added, ( current, assets ) => {
+				// None of them could be loaded, e.g. their upload to Cloudinary failed.
+				if ( ! assets.length ) {
+					throw new Error( 'No gallery assets' );
+				}
+
+				return addAssets( current, assets );
+			} );
+		}
+	};
+
+	const onRemoveVideo = ( video ) =>
+		updateAssets(
+			attributes.selectedImages.filter( ( asset ) => asset !== video )
+		);
 
 	useEffect( () => {
 		if ( errorMessage ) {
@@ -256,7 +331,7 @@ const Edit = ( { setAttributes, attributes, isSelected } ) => {
 		setAttributes( preparedAttributes );
 	}, [ preparedAttributes, setAttributes ] );
 
-	const blockProps = useBlockProps();
+	const blockProps = useBlockProps( { ref: blockRef } );
 
 	return (
 		<div { ...blockProps }>
@@ -276,12 +351,13 @@ const Edit = ( { setAttributes, attributes, isSelected } ) => {
 						icon="format-gallery"
 						disableMediaButtons={ hasImages && ! isSelected }
 						allowedTypes={ ALLOWED_MEDIA_TYPES }
-						addToGallery={ hasImages }
+						addToGallery={ !! imageIds.length }
 						isAppender={ hasImages }
 						onSelect={ ( images ) => onSelect( images ) }
-						value={ getAttachmentIds }
+						value={ imageIds }
 						multiple
 					>
+						<AddVideoButton onSelect={ onSelectVideos } />
 						{ loading && (
 							<div className="loading-spinner-container">
 								<Spinner />
@@ -291,6 +367,11 @@ const Edit = ( { setAttributes, attributes, isSelected } ) => {
 				</div>
 			</>
 			<InspectorControls>
+				<VideosPanel
+					assets={ attributes.selectedImages }
+					onRemove={ onRemoveVideo }
+					onEmpty={ () => blockRef.current?.focus() }
+				/>
 				<Controls
 					attributes={ attributes }
 					setAttributes={ setAttributes }

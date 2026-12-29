@@ -65,6 +65,69 @@ export const convertColors = ( color ) => {
 	return convertedColor;
 };
 
+/**
+ * Whether a gallery asset is a video.
+ *
+ * @param {Object} asset The gallery asset.
+ * @return {boolean} True for a video.
+ */
+export const isVideo = ( asset ) => 'video' === asset?.mediaType;
+
+const isSameAttachment = ( a, b ) =>
+	Number( a.attachmentId ) === Number( b.attachmentId );
+
+/**
+ * Keep the gallery's videos when its images change.
+ *
+ * The image picker neither shows nor returns videos, so a selection made there
+ * says nothing about them. Each video stays right after the asset it followed.
+ *
+ * @param {Object[]} previous The gallery assets before the change.
+ * @param {Object[]} next     The newly selected assets.
+ * @return {Object[]} The new selection, with the videos it was missing.
+ */
+export const keepVideos = ( previous, next ) => {
+	const merged = [ ...next ];
+
+	previous.forEach( ( asset, index ) => {
+		if (
+			! isVideo( asset ) ||
+			next.some( ( item ) => isSameAttachment( item, asset ) )
+		) {
+			return;
+		}
+
+		// The closest asset before the video that is still in the gallery.
+		let position = 0;
+		for ( let i = index - 1; i >= 0 && ! position; i-- ) {
+			position =
+				merged.findIndex( ( item ) =>
+					isSameAttachment( item, previous[ i ] )
+				) + 1;
+		}
+
+		merged.splice( position, 0, asset );
+	} );
+
+	return merged;
+};
+
+/**
+ * Add assets to the end of the gallery, except the ones that are already in it.
+ *
+ * @param {Object[]} current The gallery assets.
+ * @param {Object[]} assets  The assets to add.
+ * @return {Object[]} The new gallery assets, or the current array if there is nothing to add.
+ */
+export const addAssets = ( current, assets ) => {
+	const added = assets.filter(
+		( asset ) =>
+			! current.some( ( item ) => isSameAttachment( item, asset ) )
+	);
+
+	return added.length ? [ ...current, ...added ] : current;
+};
+
 export const setupAttributesForRendering = ( attributes ) => {
 	const dot = new Dot( '_' );
 
