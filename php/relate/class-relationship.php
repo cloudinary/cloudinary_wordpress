@@ -80,6 +80,15 @@ class Relationship {
 		if ( $cache_data ) {
 			return $cache_data;
 		}
+
+		if ( $this->is_own_context() ) {
+			$data = $this->get_own_context_data();
+
+			self::set_cache( $this->post_id, $this->context, $data );
+
+			return $data;
+		}
+
 		global $wpdb;
 		$table_name = Utils::get_relationship_table();
 		// method_exists guard handles the case where Utils was autoloaded from the old plugin version during a plugin update request.
@@ -109,6 +118,67 @@ class Relationship {
 		self::set_cache( $this->post_id, $this->context, $data );
 
 		return $data;
+	}
+
+	/**
+	 * Check whether the context of this relationship is the own media context of the post.
+	 *
+	 * @return bool
+	 */
+	protected function is_own_context() {
+		return self::is_own_media_context( $this->post_id, $this->context );
+	}
+
+	/**
+	 * Check whether a media context is the own media context of a post.
+	 *
+	 * @param int    $post_id The post ID.
+	 * @param string $context The media context.
+	 *
+	 * @return bool
+	 */
+	protected static function is_own_media_context( $post_id, $context ) {
+		/**
+		 * Filter the own media context of a post.
+		 *
+		 * The own media context is the same in every request, e.g. the language of an attachment
+		 * in a multilingual site, while the media context can depend on the request. When the
+		 * relationship is in the own context, its relation can be stored in any context, e.g.
+		 * 'default' from before the multilingual plugin, or another language that created it.
+		 *
+		 * @hook  cloudinary_media_own_context
+		 * @since 3.4.1
+		 *
+		 * @param string|null $own_context The own media context, null when the post has none.
+		 * @param int         $post_id     The post ID.
+		 *
+		 * @return string|null
+		 */
+		$own_context = apply_filters( 'cloudinary_media_own_context', null, (int) $post_id );
+
+		return is_string( $own_context ) && '' !== $own_context && sanitize_key( $own_context ) === $context;
+	}
+
+	/**
+	 * Get the relation of a post in its own media context.
+	 *
+	 * The relation in the own context comes first, then the one in 'default', then the oldest. The
+	 * order doesn't depend on the request, as the result is cached by post and context only.
+	 *
+	 * @return array|null
+	 */
+	protected function get_own_context_data() {
+		global $wpdb;
+		$table_name = Utils::get_relationship_table();
+
+		// phpcs:ignore WordPress.DB
+		$sql = $wpdb->prepare(
+			"SELECT * FROM {$table_name} WHERE `post_id` = %d ORDER BY FIELD(`media_context`, 'default', %s) DESC, `id` ASC LIMIT 1", // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+			$this->post_id,
+			$this->context
+		);
+
+		return $wpdb->get_row( $sql, ARRAY_A ); // phpcs:ignore WordPress.DB
 	}
 
 	/**
@@ -177,9 +247,74 @@ class Relationship {
 
 		if ( ! empty( $data['id'] ) ) {
 			$update = $wpdb->update( Utils::get_relationship_table(), $data, array( 'id' => $data['id'] ), array( '%s' ), array( '%d' ) );// phpcs:ignore WordPress.DB
+
+			if ( false !== $update ) {
+				$this->delete_other_relations( (int) $data['id'] );
+			}
 		}
 
 		return $update;
+	}
+
+	/**
+	 * Delete the other relations of the post, once its relation in its own context is saved.
+	 *
+	 * In its own context, the relationship can use a relation stored in an older context, and
+	 * create_delivery() recreates it in the own context. The older relations would then keep
+	 * their public ID and state on the pages that still find them, e.g. after an unsync. They are
+	 * only deleted after a successful save, so the data isn't lost when the save fails.
+	 *
+	 * @param int $relation_id The ID of the saved relation.
+	 *
+	 * @return void
+	 */
+	protected function delete_other_relations( $relation_id ) {
+		if ( ! $this->is_own_context() ) {
+			return;
+		}
+
+		// The saved relation came from the cache. Only delete the others when the database selects it
+		// too, e.g. not when an older relation was cached by a previous version of the plugin.
+		$selected = $this->get_own_context_data();
+		if ( empty( $selected['id'] ) || (int) $selected['id'] !== $relation_id ) {
+			// The next request reads the relation the database selects.
+			wp_cache_delete( $this->post_id . $this->context, Sync::META_KEYS['cloudinary'] );
+
+			return;
+		}
+
+		global $wpdb;
+		$table_name = Utils::get_relationship_table();
+
+		$contexts = $wpdb->get_col( $wpdb->prepare( "SELECT DISTINCT `media_context` FROM {$table_name} WHERE `post_id` = %d AND `id` <> %d", $this->post_id, $relation_id ) ); // phpcs:ignore WordPress.DB
+		if ( empty( $contexts ) ) {
+			return;
+		}
+
+		$wpdb->query( $wpdb->prepare( "DELETE FROM {$table_name} WHERE `post_id` = %d AND `id` <> %d", $this->post_id, $relation_id ) ); // phpcs:ignore WordPress.DB
+
+		// The relationships of the post in the other contexts can be cached with the deleted relations.
+		foreach ( $contexts as $context ) {
+			wp_cache_delete( $this->post_id . $context, Sync::META_KEYS['cloudinary'] );
+		}
+
+		// The delivery lookups can be cached with the deleted relations too, under keys made from their SQL.
+		// Flush the cache once the other relationships are saved, as their pending changes are only in the cache.
+		if ( ! has_action( 'shutdown', array( __CLASS__, 'flush_cache_after_saves' ) ) ) {
+			add_action( 'shutdown', array( __CLASS__, 'flush_cache_after_saves' ), PHP_INT_MAX );
+		}
+	}
+
+	/**
+	 * Flush the caches, once the pending relationship saves are done.
+	 *
+	 * @return void
+	 */
+	public static function flush_cache_after_saves() {
+		remove_action( 'shutdown', array( __CLASS__, 'flush_cache_after_saves' ), PHP_INT_MAX );
+
+		// A hard flush: without an argument, do_action() passes an empty string, which is a soft flush.
+		do_action( 'cloudinary_flush_cache', true );
 	}
 
 	/**
@@ -212,10 +347,55 @@ class Relationship {
 		$sql   = $wpdb->prepare( "SELECT * FROM {$table_name} WHERE {$where}", $post_ids ); // phpcs:ignore WordPress.DB
 		$posts = $wpdb->get_results( $sql, ARRAY_A ); // phpcs:ignore WordPress.DB
 
+		$selected = array();
 		foreach ( $posts as $post ) {
-			$media_context = Utils::get_media_context( $post['post_id'] );
-			self::set_cache( $post['post_id'], $media_context, $post );
+			$post_id = (int) $post['post_id'];
+
+			if ( ! isset( $selected[ $post_id ] ) ) {
+				$media_context        = Utils::get_media_context( $post_id );
+				$selected[ $post_id ] = array(
+					'context' => $media_context,
+					'own'     => self::is_own_media_context( $post_id, $media_context ),
+					'data'    => $post,
+				);
+				continue;
+			}
+
+			// In the own context, select the relation get_data() selects. Otherwise the last one, as before.
+			if ( ! $selected[ $post_id ]['own'] || self::is_preferred_relation( $post, $selected[ $post_id ]['data'], $selected[ $post_id ]['context'] ) ) {
+				$selected[ $post_id ]['data'] = $post;
+			}
 		}
+
+		foreach ( $selected as $post_id => $relation ) {
+			self::set_cache( $post_id, $relation['context'], $relation['data'] );
+		}
+	}
+
+	/**
+	 * Check whether a relation comes before another in the own context order of get_own_context_data():
+	 * the own context, then 'default', then the oldest.
+	 *
+	 * @param array  $relation    The relation.
+	 * @param array  $other       The other relation.
+	 * @param string $own_context The own context.
+	 *
+	 * @return bool
+	 */
+	protected static function is_preferred_relation( $relation, $other, $own_context ) {
+		$rank = static function ( $row ) use ( $own_context ) {
+			if ( $own_context === $row['media_context'] ) {
+				return 2;
+			}
+
+			return 'default' === $row['media_context'] ? 1 : 0;
+		};
+
+		if ( $rank( $relation ) !== $rank( $other ) ) {
+			return $rank( $relation ) > $rank( $other );
+		}
+
+		return (int) $relation['id'] < (int) $other['id'];
 	}
 
 	/**
@@ -255,7 +435,8 @@ class Relationship {
 	 * Delete the relationship cache.
 	 */
 	public function delete_cache() {
-		$key = $this->post_id . $this->media_context;
+		// The cache key is the context of this object, which can differ from the context of the relation found for it.
+		$key = $this->post_id . $this->context;
 
 		wp_cache_delete( $key, Sync::META_KEYS['cloudinary'] );
 	}

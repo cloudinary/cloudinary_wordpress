@@ -69,6 +69,7 @@ class WPML extends Integrations {
 		add_filter( 'wp_generate_attachment_metadata', array( $this, 'wp_generate_attachment_metadata' ), 10, 3 );
 		add_action( 'cloudinary_ready', array( $this, 'setup_cron' ) );
 		add_filter( 'cloudinary_media_context', array( $this, 'add_wpml_context' ), 10, 2 );
+		add_filter( 'cloudinary_media_own_context', array( $this, 'own_media_context' ), 10, 2 );
 		add_filter( 'cloudinary_media_context_query', array( $this, 'filter_media_context_query' ) );
 		add_filter( 'cloudinary_media_context_things', array( $this, 'filter_media_context_things' ) );
 		add_filter( 'cloudinary_home_url', array( $this, 'home_url' ) );
@@ -165,6 +166,11 @@ class WPML extends Integrations {
 	/**
 	 * Add the WPML context to the media.
 	 *
+	 * The context is the current language. An attachment without a translation in the current
+	 * language is delivered as is (see contextualized_post_id()), so it keeps the context of its
+	 * own language: it then uses the same relation, transformations and sync signatures in every
+	 * language, instead of a copy of its relation per language.
+	 *
 	 * @param null|string $context       The context.
 	 * @param null|int    $attachment_id The attachment ID.
 	 *
@@ -173,18 +179,133 @@ class WPML extends Integrations {
 	public function add_wpml_context( $context, $attachment_id ) {
 		if ( is_null( $attachment_id ) || 'attachment' === get_post_type( $attachment_id ) ) {
 			$context = apply_filters( 'wpml_current_language', null );
+
+			if ( $attachment_id && $this->is_language( $context ) && ! apply_filters( 'wpml_object_id', $attachment_id, 'attachment', false, $context ) ) {
+				$language = $this->get_attachment_language( $attachment_id );
+
+				if ( $language ) {
+					$context = $language;
+				}
+			}
 		}
 
 		return $context;
 	}
 
 	/**
+	 * Get the own media context of an attachment: its language.
+	 *
+	 * The relationship of an attachment in its own language then finds its relation in any context
+	 * (see Relationship::get_data()). That relationship is used in its own language, and in the
+	 * languages without a translation (see add_wpml_context()).
+	 *
+	 * @param string|null $own_context The own media context.
+	 * @param int         $post_id     The post ID.
+	 *
+	 * @return string|null
+	 */
+	public function own_media_context( $own_context, $post_id ) {
+		if ( 'attachment' !== get_post_type( $post_id ) ) {
+			return $own_context;
+		}
+
+		$language = $this->get_attachment_language( $post_id );
+
+		return $language ? $language : $own_context;
+	}
+
+	/**
+	 * Get the WPML language of an attachment.
+	 *
+	 * @param int $attachment_id The attachment ID.
+	 *
+	 * @return string|null The language code, or null when the attachment has no language.
+	 */
+	protected function get_attachment_language( $attachment_id ) {
+		$language = apply_filters(
+			'wpml_element_language_code',
+			null,
+			array(
+				'element_id'   => $attachment_id,
+				'element_type' => 'attachment',
+			)
+		);
+
+		return is_string( $language ) && '' !== $language ? $language : null;
+	}
+
+	/**
 	 * Filter the media context query.
+	 *
+	 * Besides the relations of the current language, match the relation of an attachment that has
+	 * no translation in the current language, stored in the attachment's own language (see
+	 * add_wpml_context()). That relation is only used when the URL has no relation in the current
+	 * language. When several attachments of a translation group share the URL, the original's
+	 * relation is used.
 	 *
 	 * @return string
 	 */
 	public function filter_media_context_query() {
-		return 'media_context IN ( %s, %s )';
+		$query    = 'media_context IN ( %s, %s )';
+		$language = apply_filters( 'wpml_current_language', null );
+
+		if ( ! $this->is_language( $language ) ) {
+			return $query;
+		}
+
+		global $wpdb;
+		$relations    = Utils::get_relationship_table();
+		$translations = $wpdb->prefix . 'icl_translations';
+		$contexts     = Utils::get_media_context_things();
+		$in_contexts  = implode( ', ', array_fill( 0, count( $contexts ), '%s' ) );
+
+		// The WPML table can have another collation than the relationship table, so the language codes are compared in one collation. It also ignores the case, as the media context is lowercase.
+		// phpcs:disable WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare -- Table names can't be placeholders; the contexts placeholders are built above.
+		$untranslated = $wpdb->prepare(
+			"NOT EXISTS (
+				SELECT 1 FROM {$relations} AS current_relation
+				WHERE current_relation.url_hash = {$relations}.url_hash
+				AND current_relation.media_context IN ( {$in_contexts} )
+			)
+			AND EXISTS (
+				SELECT 1 FROM {$translations} AS attachment_language
+				WHERE attachment_language.element_type = 'post_attachment'
+				AND attachment_language.element_id = {$relations}.post_id
+				AND CONVERT( attachment_language.language_code USING utf8mb4 ) = CONVERT( {$relations}.media_context USING utf8mb4 )
+				AND NOT EXISTS (
+					SELECT 1 FROM {$translations} AS translation
+					WHERE translation.trid = attachment_language.trid
+					AND translation.language_code = %s
+				)
+				AND (
+					attachment_language.source_language_code IS NULL
+					OR NOT EXISTS (
+						SELECT 1 FROM {$translations} AS original_language
+						INNER JOIN {$relations} AS original_relation
+						ON original_relation.post_id = original_language.element_id
+						AND CONVERT( original_relation.media_context USING utf8mb4 ) = CONVERT( original_language.language_code USING utf8mb4 )
+						WHERE original_language.trid = attachment_language.trid
+						AND original_language.source_language_code IS NULL
+						AND original_relation.url_hash = {$relations}.url_hash
+					)
+				)
+			)",
+			array_merge( $contexts, array( $language ) )
+		);
+		// phpcs:enable
+
+		return "( {$query} OR ( {$untranslated} ) )";
+	}
+
+	/**
+	 * Check whether a WPML language code is a single language, and not e.g. "all" in the admin.
+	 *
+	 * @param mixed $language The language code.
+	 *
+	 * @return bool
+	 */
+	protected function is_language( $language ) {
+		return is_string( $language ) && '' !== $language && 'all' !== $language;
 	}
 
 	/**
@@ -261,6 +382,9 @@ class WPML extends Integrations {
 	/**
 	 * Get the contextualized post id.
 	 *
+	 * This is the translation of the attachment in the current language. An attachment without a
+	 * translation in the current language is delivered as is, like WordPress shows it.
+	 *
 	 * @param int $post_id The attachment id.
 	 *
 	 * @return int
@@ -270,7 +394,7 @@ class WPML extends Integrations {
 			return $post_id;
 		}
 
-		return apply_filters( 'wpml_object_id', $post_id, 'attachment' );
+		return apply_filters( 'wpml_object_id', $post_id, 'attachment', true );
 	}
 
 	/**

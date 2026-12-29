@@ -977,7 +977,7 @@ class Delivery implements Setup {
 					 */
 					$post_id = apply_filters( 'cloudinary_contextualized_post_id', $result->post_id );
 
-					// The contextualized post can be missing, e.g. WPML returns null for an attachment without a translation.
+					// The contextualized post can be missing, e.g. when a filter returns null. Don't deliver it.
 					if ( empty( $post_id ) || ! $this->is_deliverable( $post_id ) ) {
 						continue;
 					}
