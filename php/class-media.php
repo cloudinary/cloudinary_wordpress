@@ -549,22 +549,30 @@ class Media extends Settings_Component implements Setup {
 	 * @return string|null
 	 */
 	public function convert_media_extension( $filename ) {
-
-		$conversion_types = $this->get_convertible_extensions();
-		$info             = Utils::pathinfo( $filename );
-		$convert          = 'jpg'; // Default handler.
-
-		if ( ! empty( $info['extension'] ) ) {
-			$extension = strtolower( $info['extension'] );
-
-			if ( ! empty( $conversion_types[ $extension ] ) ) {
-				$convert = $conversion_types[ $extension ];
-			}
-		}
+		$info    = Utils::pathinfo( $filename );
+		$convert = $this->get_converted_format( $info['extension'] ?? '' );
 
 		$filename = trailingslashit( $info['dirname'] ) . $info['filename'] . '.' . $convert;
 
 		return $filename;
+	}
+
+	/**
+	 * Get the image format a file format is delivered as when shown as an image, e.g. a PDF's preview is a JPG.
+	 *
+	 * @param string $format The file format (extension).
+	 *
+	 * @return string
+	 */
+	public function get_converted_format( $format ) {
+		$conversion_types = $this->get_convertible_extensions();
+		$format           = strtolower( (string) $format );
+
+		if ( ! empty( $conversion_types[ $format ] ) ) {
+			return $conversion_types[ $format ];
+		}
+
+		return 'jpg'; // Default handler.
 	}
 
 	/**
@@ -589,6 +597,18 @@ class Media extends Settings_Component implements Setup {
 		$mime          = wp_check_filetype( get_attached_file( $attachment_id ) );
 
 		return in_array( $mime['ext'], $preview_types, true );
+	}
+
+	/**
+	 * Check if an image of an attachment is delivered as its image preview (i.e. a PDF's), in an image format.
+	 * Only public (upload) delivery has sized URLs, which previews are built from.
+	 *
+	 * @param int $attachment_id The attachment ID.
+	 *
+	 * @return bool
+	 */
+	public function is_image_preview( $attachment_id ) {
+		return 'upload' === $this->get_media_delivery( $attachment_id ) && $this->is_preview_only( $attachment_id );
 	}
 
 	/**
@@ -972,6 +992,34 @@ class Media extends Settings_Component implements Setup {
 	 * @return array
 	 */
 	public function get_transformations( $attachment_id, $transformations = array(), $overwrite_transformations = false ) {
+		return $this->build_transformations( $attachment_id, $transformations, $overwrite_transformations, false );
+	}
+
+	/**
+	 * Get transformations for the image preview of a preview only type (i.e PDF), to use in a final URL.
+	 * Its defaults are the image ones (format, quality...), which the file itself doesn't get.
+	 *
+	 * @param int   $attachment_id             The attachment ID.
+	 * @param array $transformations           Base/starter set of transformations.
+	 * @param bool  $overwrite_transformations Flag to indicate if default transformations should not be applied.
+	 *
+	 * @return array
+	 */
+	public function get_preview_transformations( $attachment_id, $transformations = array(), $overwrite_transformations = false ) {
+		return $this->build_transformations( $attachment_id, $transformations, $overwrite_transformations, true );
+	}
+
+	/**
+	 * Build transformations for an attachment to use in a final URL.
+	 *
+	 * @param int   $attachment_id             The attachment ID.
+	 * @param array $transformations           Base/starter set of transformations.
+	 * @param bool  $overwrite_transformations Flag to indicate if default transformations should not be applied.
+	 * @param bool  $as_image                  Apply the default image transformations whatever the file type.
+	 *
+	 * @return array
+	 */
+	private function build_transformations( $attachment_id, $transformations, $overwrite_transformations, $as_image ) {
 		static $cache = array();
 
 		$key = $this->get_cache_key( func_get_args() );
@@ -989,7 +1037,7 @@ class Media extends Settings_Component implements Setup {
 
 		// Defaults are only to be added on front, main images ( not breakpoints, since these are adapted down), and videos.
 		if ( false === $overwrite_transformations && ! Utils::is_admin() ) {
-			$transformations = $this->apply_default_transformations( $transformations, $attachment_id );
+			$transformations = $this->apply_default_transformations( $transformations, $attachment_id, $as_image ? 'image' : null );
 		}
 
 		/**
@@ -1224,12 +1272,13 @@ class Media extends Settings_Component implements Setup {
 	/**
 	 * Apply default image transformations before building the URL.
 	 *
-	 * @param array      $transformations    The set of transformations.
-	 * @param int|string $attachment_id_type The attachment ID | or attachment type.
+	 * @param array       $transformations    The set of transformations.
+	 * @param int|string  $attachment_id_type The attachment ID | or attachment type.
+	 * @param string|null $type               The media type whose defaults apply, if not the attachment's own (i.e. image, for a PDF's preview).
 	 *
 	 * @return array
 	 */
-	public function apply_default_transformations( array $transformations, $attachment_id_type ) {
+	public function apply_default_transformations( array $transformations, $attachment_id_type, $type = null ) {
 		static $cache = array(), $freeform = array();
 
 		$key = $this->get_cache_key( func_get_args() );
@@ -1247,9 +1296,11 @@ class Media extends Settings_Component implements Setup {
 		if ( false === apply_filters( 'cloudinary_apply_default_transformations', true, $attachment_id_type ) ) {
 			return $transformations;
 		}
-		$type = $attachment_id_type;
-		if ( is_numeric( $attachment_id_type ) ) {
-			$type = $this->get_media_type( $attachment_id_type );
+		if ( null === $type ) {
+			$type = $attachment_id_type;
+			if ( is_numeric( $attachment_id_type ) ) {
+				$type = $this->get_media_type( $attachment_id_type );
+			}
 		}
 		// Base image level.
 		$new_transformations = array(
@@ -1431,14 +1482,19 @@ class Media extends Settings_Component implements Setup {
 			$transformations = $this->get_transformations_from_string( $transformations, $resource_type );
 		}
 
-		$pre_args['transformation'] = $this->get_transformations( $attachment_id, $transformations, $overwrite_transformations );
+		// A sized URL of a preview only type (i.e PDF) is its image preview, so it gets the image defaults (format, quality).
+		// The file URL itself has no size, and must keep serving the file.
+		$is_preview = ! empty( $set_size ) && $this->is_preview_only( $attachment_id );
+
+		$pre_args['transformation'] = $is_preview
+			? $this->get_preview_transformations( $attachment_id, $transformations, $overwrite_transformations )
+			: $this->get_transformations( $attachment_id, $transformations, $overwrite_transformations );
 
 		// Make a copy as not to destroy the options in \Cloudinary::cloudinary_url().
 		$args = $pre_args;
 		$url  = $this->plugin->components['connect']->api->cloudinary_url( $cloudinary_id, $args, $set_size, $attachment_id );
 
-		// Check if this type is a preview only type. i.e PDF.
-		if ( ! empty( $set_size ) && $this->is_preview_only( $attachment_id ) ) {
+		if ( $is_preview ) {
 			$url = $this->convert_media_extension( $url );
 		}
 
@@ -1861,7 +1917,12 @@ class Media extends Settings_Component implements Setup {
 			$this->in_downsize = false;
 
 			// Preview formats.
-			if ( empty( $image ) && $this->is_preview_only( $attachment_id ) ) {
+			if ( empty( $image ) && $this->is_preview_only( $attachment_id ) && ! is_array( $size ) ) {
+				// A named size the preview doesn't have falls back to the full preview, as in core.
+				$meta = wp_get_attachment_metadata( $attachment_id );
+				$size = ! empty( $meta['sizes']['full'] ) ? array( $meta['sizes']['full']['width'], $meta['sizes']['full']['height'] ) : array();
+			}
+			if ( empty( $image ) && ! empty( $size ) && $this->is_preview_only( $attachment_id ) ) {
 				$image = array(
 					$this->cloudinary_url( $attachment_id, $size, array(), $cloudinary_id ),
 					$size[0],

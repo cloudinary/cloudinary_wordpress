@@ -205,6 +205,43 @@ class Test_Delivery_Parse_Element extends WP_UnitTestCase {
 	}
 
 	/**
+	 * An image tag of a PDF shows its image preview, so the lazy loader and responsive breakpoints, which build URLs
+	 * from data-format and data-public-id, must get an image format, never the PDF's own.
+	 *
+	 * @return void
+	 */
+	public function test_pdf_image_tag_gets_an_image_format() {
+		$delivery = $this->get_delivery();
+		$pdf_id   = self::factory()->post->create(
+			array(
+				'post_type'      => 'attachment',
+				'post_mime_type' => 'application/pdf',
+			)
+		);
+		update_post_meta( $pdf_id, '_wp_attached_file', 'brochure.pdf' );
+
+		$url  = \Cloudinary\Utils::clean_url( content_url() ) . '/uploads/brochure-pdf.jpg';
+		$item = array(
+			'post_id'    => $pdf_id,
+			'public_id'  => 'brochure',
+			'sized_url'  => '/uploads/brochure.pdf',
+			'sync_type'  => 'media',
+			'format'     => 'pdf',
+			'width'      => 612,
+			'height'     => 792,
+			'post_state' => 'enable',
+		);
+
+		$delivery->known[ $url ] = $item;
+
+		$element = $delivery->parse_element( '<img width="212" height="300" src="https:' . $url . '" alt="" />' );
+
+		$this->assertSame( $pdf_id, $element['id'] );
+		$this->assertSame( 'jpg', $element['format'] );
+		$this->assertSame( 'brochure.jpg', $element['atts']['data-public-id'] );
+	}
+
+	/**
 	 * A Cloudinary src for a public ID Delivery doesn't know is left alone.
 	 *
 	 * @return void
