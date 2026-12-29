@@ -73,7 +73,9 @@ if ( wp.media ) {
 			const library = this.model.get( 'library' );
 			const attachment = wp.media.model.Attachment;
 			// Set widget to same as model.
-			CLDN.mloptions.multiple = controller.options.multiple;
+			// The state says whether it takes several items (WooCommerce's product
+			// gallery sets it there, not on the frame): `true`, `'add'` or `false`.
+			CLDN.mloptions.multiple = Boolean( this.model.get( 'multiple' ) );
 			if ( this.cid !== this.active ) {
 				CLDN.mloptions.inline_container =
 					'#cloudinary-dam-' + controller.cid;
