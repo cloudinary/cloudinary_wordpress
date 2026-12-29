@@ -807,6 +807,29 @@ class Media extends Settings_Component implements Setup {
 	}
 
 	/**
+	 * Get the ID of the attachment already imported for an asset with the same transformations.
+	 *
+	 * @param array $asset The asset payload, with its sync_key, public_id and transformations.
+	 *
+	 * @return int The attachment ID, or 0 if there is none.
+	 */
+	protected function get_id_from_asset( $asset ) {
+		$attachment_id = $this->get_id_from_sync_key( $asset['sync_key'] );
+
+		if ( empty( $attachment_id ) && ! empty( $asset['transformations'] ) ) {
+			// Attachments used to be saved with the transformations in their key twice.
+			$legacy_id = $this->get_id_from_sync_key( $asset['sync_key'] . wp_json_encode( $asset['transformations'] ) );
+
+			// Unsyncing an attachment left that key behind, so check that it is still linked to the asset.
+			if ( ! empty( $legacy_id ) && $asset['public_id'] === $this->get_post_meta( $legacy_id, Sync::META_KEYS['public_id'], true ) ) {
+				$attachment_id = $legacy_id;
+			}
+		}
+
+		return empty( $attachment_id ) ? 0 : (int) $attachment_id;
+	}
+
+	/**
 	 * Get all ID's linked to a public_id.
 	 *
 	 * @param string $public_id Key for matching a post_id.
@@ -2258,21 +2281,19 @@ class Media extends Settings_Component implements Setup {
 		// Create the attachment.
 		$attachment_id = wp_insert_attachment( $post_args, false );
 
-		$sync_key = $asset['sync_key'];
 		// Capture public_id. Use core update_post_meta since this attachment data doesnt exist yet.
 		$this->update_post_meta( $attachment_id, Sync::META_KEYS['public_id'], $public_id );
 
 		// Capture version number.
 		$this->update_post_meta( $attachment_id, Sync::META_KEYS['version'], $asset['version'] );
 		if ( ! empty( $asset['transformations'] ) ) {
-			// Save a combined key.
-			$sync_key .= wp_json_encode( $asset['transformations'] );
 			// Use post meta temporarily to store the transformations until the attachment gets a sync relationship.
 			$this->update_post_meta( $attachment_id, Sync::META_KEYS['transformation'], $asset['transformations'] );
 		}
 
 		// Create a trackable key in post meta to allow getting the attachment id from URL with transformations.
-		update_post_meta( $attachment_id, '_' . md5( $sync_key ), true );
+		// The payload's sync key already includes the transformations.
+		update_post_meta( $attachment_id, '_' . md5( $asset['sync_key'] ), true );
 
 		// Create a trackable key in post meta to allow getting the attachment id from URL.
 		update_post_meta( $attachment_id, '_' . md5( 'base_' . $public_id ), true );
@@ -2369,7 +2390,7 @@ class Media extends Settings_Component implements Setup {
 		}
 
 		// Attempt to find attachment ID.
-		$asset['attachment_id'] = $this->get_id_from_sync_key( $asset['sync_key'] );
+		$asset['attachment_id'] = $this->get_id_from_asset( $asset );
 		$asset['instances']     = Relationship::get_ids_by_public_id( $asset['public_id'] );
 
 		/**
@@ -2423,6 +2444,15 @@ class Media extends Settings_Component implements Setup {
 		$nonce = Utils::get_sanitized_text( 'nonce', INPUT_POST );
 		if ( is_user_logged_in() && wp_verify_nonce( $nonce, 'wp_rest' ) && current_user_can( 'upload_files' ) ) {
 			$asset = $this->get_asset_payload();
+
+			// An import that was interrupted left an attachment without its file: finish it, rather than return it as ready.
+			$is_pending = ! empty( $asset['attachment_id'] ) && empty( get_post_meta( $asset['attachment_id'], '_wp_attached_file', true ) );
+			if ( $is_pending && ! current_user_can( 'edit_post', $asset['attachment_id'] ) ) {
+				// Only a user who can edit the attachment can download its file, so create another one.
+				$asset['attachment_id'] = 0;
+				$is_pending             = false;
+			}
+
 			// Set a base array for pulling an asset if needed.
 			$base_return = array(
 				'fetch'         => Utils::rest_url( REST_API::BASE . '/asset' ),
@@ -2433,7 +2463,9 @@ class Media extends Settings_Component implements Setup {
 				'attachment_id' => $asset['attachment_id'],
 				'public_id'     => $asset['public_id'],
 			);
-			if ( empty( $asset['attachment_id'] ) ) {
+			if ( $is_pending ) {
+				$return = $base_return;
+			} elseif ( empty( $asset['attachment_id'] ) ) {
 				$return                  = $base_return;
 				$asset['attachment_id']  = $this->create_attachment( $asset, $asset['public_id'] );
 				$return['attachment_id'] = $asset['attachment_id'];
