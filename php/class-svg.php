@@ -100,9 +100,11 @@ class SVG extends Delivery_Feature {
 		}
 		$ext = Utils::pathinfo( $original_filename, PATHINFO_EXTENSION );
 		if ( $ext && 'svg' === strtolower( $ext ) ) {
-			libxml_use_internal_errors();
-			$data = simplexml_load_file( $file );
-			if ( 'svg' === $data->getName() ) {
+			$previous_errors = libxml_use_internal_errors( true );
+			$data            = simplexml_load_file( $file );
+			libxml_clear_errors();
+			libxml_use_internal_errors( $previous_errors );
+			if ( $data instanceof \SimpleXMLElement && 'svg' === $data->getName() ) {
 				$width   = $data->attributes()['width'];
 				$height  = $data->attributes()['height'];
 				$viewbox = $data->attributes()['viewBox'];
