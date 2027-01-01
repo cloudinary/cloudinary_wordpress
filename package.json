@@ -119,7 +119,7 @@
     "rtlcss-webpack-plugin": "^4.0.4",
     "taffydb": "^2.7.3",
     "terser-webpack-plugin": "^5.3.14",
-    "webpack": "^5.113.0",
+    "webpack": "^5.114.5",
     "webpack-cli": "^7.3.3",
     "wp-hookdoc": "^0.2.0"
   },
